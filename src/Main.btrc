@@ -1,0 +1,65 @@
+import Library.Callback;
+import Library.Console;
+import Library.GUI;
+import Library.Process;
+import Library.Vector;
+
+import ./Settings.btrc;
+import ./Tunnel.btrc;
+import ./Window.btrc;
+
+string usage() {
+    return "vpn                the window\n"
+        + "vpn status         connected, connecting or disconnected\n"
+        + "vpn connect        bring the tunnel up from the chosen file\n"
+        + "vpn disconnect     take it down\n"
+        + "vpn toggle         the other of the two\n"
+        + "vpn choose [FILE]  remember FILE as the WireGuard file; without FILE, ask with a file chooser";
+}
+
+// The desktop's own file chooser. "" when it was closed without a choice.
+string ask() {
+    ExecResult asked = ChildProcess.run("zenity", ["--file-selection", "--title=Choose your WireGuard file", "--file-filter=WireGuard files (*.conf) | *.conf", "--file-filter=All files | *"]);
+    return asked.ok() ? asked.trimmed() : "";
+}
+
+void window(Settings settings, Tunnel tunnel) {
+    GUI.initialize();
+    var actions = CallbackScope();
+    try {
+        var shown = VpnWindow(settings, tunnel, actions);
+        shown.open();
+        GUI.run();
+    } finally {
+        actions.cancel();
+        GUI.close();
+    }
+}
+
+int main(Vector<string> args) {
+    try {
+        var settings = Settings.standard();
+        var tunnel = Tunnel();
+        string command = args.length == 0 ? "window" : args.get(0);
+        if (command == "window") { window(settings, tunnel); }
+        else if (command == "status") {
+            TunnelState state = tunnel.state();
+            print(state == TUNNEL_UP ? "connected" : state == TUNNEL_STARTING ? "connecting" : "disconnected");
+        }
+        else if (command == "connect") { tunnel.connect(settings.file()); }
+        else if (command == "disconnect") { tunnel.disconnect(); }
+        else if (command == "toggle") {
+            if (tunnel.state() == TUNNEL_DOWN) { tunnel.connect(settings.file()); } else { tunnel.disconnect(); }
+        }
+        else if (command == "choose") {
+            string file = args.length > 1 ? args.get(1) : ask();
+            if (!file.isEmpty()) { settings.choose(file); }
+        }
+        else if (command == "--help" || command == "help") { print(usage()); }
+        else { Console.error(usage()); return 2; }
+        return 0;
+    } catch (string error) {
+        Console.error(f"vpn: {error}");
+        return 1;
+    }
+}

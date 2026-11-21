@@ -1,0 +1,6 @@
+manifest-version = 1
+[package]
+name = "vpn_tests"
+[dependencies]
+vpn = { path = "../src" }
+testkit = { path = "testkit" }

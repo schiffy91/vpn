@@ -1,0 +1,61 @@
+import Library.CLI;
+import Library.Process;
+import testkit.Lab;
+
+// An ordinary user of the machine, with no session of their own: what the program needs is all it is given.
+string asUser(string command) { return "runuser -u deck -- env HOME=/home/deck XDG_RUNTIME_DIR=/run/deck " + command; }
+
+int main(int argc, char** argv) {
+    try {
+        var lab = Lab(CLIArgs(argc, argv).require(0, "Supply the lab's descriptor"));
+        lab.startAll();
+        var server = lab.guest("server"); var client = lab.guest("client");
+        server.waitForUnit("multi-user.target"); client.waitForUnit("NetworkManager.service");
+        print("A WireGuard server, and a file for the machine that holds its key");
+        server.succeed("umask 077; wg genkey > /run/server.key; wg genkey > /run/client.key");
+        string serverKey = server.succeed("wg pubkey < /run/server.key").trim();
+        string clientKey = server.succeed("wg pubkey < /run/client.key").trim();
+        string clientSecret = server.succeed("cat /run/client.key").trim();
+        server.succeed(f"ip link add wg0 type wireguard && ip address add 10.100.0.1/24 dev wg0 && wg set wg0 listen-port 51820 private-key /run/server.key peer {clientKey} allowed-ips 10.100.0.2/32 && ip link set wg0 up");
+        client.succeed("install -d -o deck -m 700 /run/deck /home/deck/keys");
+        string file = f"[Interface]\nPrivateKey = {clientSecret}\nAddress = 10.100.0.2/24\n\n[Peer]\nPublicKey = {serverKey}\nEndpoint = 10.55.1.1:51820\nAllowedIPs = 10.100.0.0/24\n";
+        client.succeed(f"printf %s {ShellWords.quote(file)} > '/home/deck/keys/My Home.conf' && chown deck '/home/deck/keys/My Home.conf' && chmod 600 '/home/deck/keys/My Home.conf'");
+
+        print("Before a file is chosen there is nothing to connect with");
+        client.succeed(asUser("vpn status") + " | grep -qx disconnected");
+        client.fail(asUser("vpn connect"));
+        client.fail("ping -c 1 -W 2 10.100.0.1");
+
+        print("The chosen file brings the tunnel up, whatever the file is called");
+        client.succeed(asUser("vpn choose '/home/deck/keys/My Home.conf'"));
+        client.succeed(asUser("vpn connect"));
+        client.succeed(asUser("vpn status") + " | grep -qx connected");
+        client.waitUntil("ping -c 1 -W 2 10.100.0.1", 30);
+        server.waitUntil("ping -c 1 -W 2 10.100.0.2", 30);
+
+        print("The key is in the owner's file and in memory, nowhere else");
+        client.fail(f"grep -rsF {ShellWords.quote(clientSecret)} /etc /home/deck/.config /run/deck /tmp");
+        client.succeed("test -z \"$(ls -A /etc/NetworkManager/system-connections 2>/dev/null)\"");
+
+        print("Toggling takes it down and brings it back");
+        client.succeed(asUser("vpn toggle"));
+        client.succeed(asUser("vpn status") + " | grep -qx disconnected");
+        client.fail("ping -c 1 -W 2 10.100.0.1");
+        client.fail("nmcli connection show vpn");
+        client.succeed(asUser("vpn toggle"));
+        client.waitUntil("ping -c 1 -W 2 10.100.0.1", 30);
+        client.succeed(asUser("vpn disconnect"));
+        client.fail("ip link show vpn");
+
+        print("A file that is no WireGuard file is refused and leaves nothing behind");
+        client.succeed("echo nonsense > /home/deck/keys/bad.conf && chown deck /home/deck/keys/bad.conf");
+        client.succeed(asUser("vpn choose /home/deck/keys/bad.conf"));
+        client.fail(asUser("vpn connect"));
+        client.fail("nmcli connection show vpn");
+        client.succeed("test -z \"$(ls -A /run/deck/vpn 2>/dev/null)\"");
+
+        lab.close();
+        print("PASS: an ordinary user brings a WireGuard tunnel up and down from a chosen file, and the key is copied nowhere");
+        return 0;
+    } catch (string error) { print(error); return 1; }
+}

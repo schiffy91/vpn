@@ -1,0 +1,104 @@
+import Library.App;
+import Library.Callback;
+import Library.GUI;
+import Library.GUI.IButton;
+import Library.GUI.ILabel;
+import Library.GUI.IWindow;
+import Library.Process;
+
+import ./Settings.btrc;
+import ./Tunnel.btrc;
+
+class Switch implements IButtonAction {
+    private VpnWindow window;
+
+    public Switch(VpnWindow window) { self.window = window; }
+
+    public void invoke() { self.window.toggle(); }
+}
+
+class Choose implements IButtonAction {
+    private VpnWindow window;
+
+    public Choose(VpnWindow window) { self.window = window; }
+
+    public void invoke() { self.window.choose(); }
+}
+
+// One window: how the tunnel stands, a button that turns it on or off, and a button that picks the file.
+class VpnWindow implements IApplicationWork {
+    private Settings settings;
+    private Tunnel tunnel;
+    private IWindow window;
+    private ILabel headline;
+    private ILabel detail;
+    private IButton toggler;
+    private BackgroundProcess? chooser = null;
+    private ICallbackRegistration? timer = null;
+    private string problem = "";
+
+    public VpnWindow(Settings settings, Tunnel tunnel, CallbackScope actions) {
+        self.settings = settings;
+        self.tunnel = tunnel;
+        self.window = GUI.createWindow("VPN", 480.0, 230.0);
+        var content = GUI.createColumn(14.0);
+        content.setPadding(24.0, 24.0, 24.0, 24.0);
+        self.headline = GUI.createLabel();
+        self.headline.setFont(22.0, true);
+        self.detail = GUI.createLabel();
+        self.detail.setSecondary(true);
+        self.detail.setWrapping(true);
+        var buttons = GUI.createRow(10.0);
+        self.toggler = GUI.createButton("Connect");
+        var choose = GUI.createButton("Choose file…");
+        self.window.attachRoot(content);
+        content.attach(self.headline);
+        content.attach(self.detail);
+        content.attach(buttons);
+        buttons.attach(self.toggler);
+        buttons.attach(choose);
+        self.toggler.onAction(Switch(self), actions);
+        choose.onAction(Choose(self), actions);
+    }
+
+    public void open() {
+        self.show();
+        self.window.show();
+        self.timer = GUI.postAfter(1.0, self);
+    }
+
+    public void run() {
+        if (!self.window.isOpen()) { GUI.requestQuit(); return; }  // closed from the desktop
+        self.show();
+        self.timer = GUI.postAfter(1.0, self);
+    }
+
+    public void toggle() {
+        self.problem = "";
+        try {
+            if (self.tunnel.state() == TUNNEL_DOWN) { self.tunnel.connect(self.settings.file()); }
+            else { self.tunnel.disconnect(); }
+        } catch (string error) { self.problem = error; }
+        self.show();
+    }
+
+    // The chooser is this program again, so the window keeps drawing while it is open. The next look at the
+    // configuration, a second later at most, shows what was picked.
+    public void choose() {
+        if (self.chooser != null && self.chooser.running()) { return; }
+        self.problem = "";
+        self.chooser = BackgroundProcess.start("/proc/self/exe", ["choose"]);
+    }
+
+    private void show() {
+        string file = self.settings.file();
+        TunnelState state = self.tunnel.state();
+        if (state == TUNNEL_UP) { self.headline.setText("Connected"); self.toggler.setTitle("Disconnect"); }
+        else if (state == TUNNEL_STARTING) { self.headline.setText("Connecting…"); self.toggler.setTitle("Disconnect"); }
+        else { self.headline.setText("Not connected"); self.toggler.setTitle("Connect"); }
+        self.toggler.setEnabled(state != TUNNEL_DOWN || !file.isEmpty());
+        if (!self.problem.isEmpty()) { self.detail.setText(self.problem); }
+        else if (file.isEmpty()) { self.detail.setText("Choose your WireGuard file to begin."); }
+        else { self.detail.setText(file); }
+    }
+}
