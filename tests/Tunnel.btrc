@@ -1,5 +1,5 @@
-import Library.CLI;
-import Library.Process;
+import Library.System.CLI;
+import Library.System.Process;
 import testkit.Lab;
 
 // An ordinary user of the machine, with no session of their own: what the program needs is all it is given.

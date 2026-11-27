@@ -1,6 +1,5 @@
-import Library.FileSystem;
-import Library.FileSystem.ApplicationDirectories;
-import Library.JSON;
+import Library.System.FileSystem;
+import Library.System.FileSystem.ApplicationDirectories;
 
 // What the app remembers: where the WireGuard file is. The file stays where its owner keeps it.
 class Settings {
@@ -18,7 +17,7 @@ class Settings {
 
     public string file() {  // "" while none is chosen, or the configuration cannot be read
         if (!FileSystem.isFile(self.path)) { return ""; }
-        JSONValue stored = JSONValue.readFile(self.path);
+        JSONValue stored = JSONValue.parse(Path.readAll(self.path));
         if (stored.isError() || !stored.has("file") || !stored.get("file").isString()) { return ""; }
         return stored.get("file").asString();
     }

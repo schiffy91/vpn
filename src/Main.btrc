@@ -1,8 +1,7 @@
-import Library.Callback;
-import Library.Console;
-import Library.GUI;
-import Library.Process;
-import Library.Vector;
+import Library.Interop.Callback;
+import Library.System.Terminal.Console;
+import Library.UI.Native;
+import Library.System.Process;
 
 import ./Settings.btrc;
 import ./Tunnel.btrc;
