@@ -17,7 +17,7 @@ class Settings {
 
     public string file() {  // "" while none is chosen, or the configuration cannot be read
         if (!FileSystem.isFile(self.path)) { return ""; }
-        JSONValue stored = JSONValue.parse(Path.readAll(self.path));
+        JSONValue stored = Path.readJSON(self.path);
         if (stored.isError() || !stored.has("file") || !stored.get("file").isString()) { return ""; }
         return stored.get("file").asString();
     }

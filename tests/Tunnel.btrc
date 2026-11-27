@@ -5,9 +5,9 @@ import testkit.Lab;
 // An ordinary user of the machine, with no session of their own: what the program needs is all it is given.
 string asUser(string command) { return "runuser -u deck -- env HOME=/home/deck XDG_RUNTIME_DIR=/run/deck " + command; }
 
-int main(int argc, char** argv) {
+int main(Vector<string> args) {
     try {
-        var lab = Lab(CLIArgs(argc, argv).require(0, "Supply the lab's descriptor"));
+        var lab = Lab(CLIArgs.from(args).require(0, "Supply the lab's descriptor"));
         lab.startAll();
         var server = lab.guest("server"); var client = lab.guest("client");
         server.waitForUnit("multi-user.target"); client.waitForUnit("NetworkManager.service");
