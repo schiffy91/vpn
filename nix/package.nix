@@ -13,7 +13,7 @@ in rec {
     inherit src;
     programs.vpn = "Main.btrc";
     linkPlan = true;
-    buildInputs = [ pkgs.gtk4 pkgs.wayland pkgs.libx11 inputs.btrc.packages.${pkgs.stdenv.hostPlatform.system}.wgpu-native ];
+    buildInputs = [ pkgs.gtk4 pkgs.wayland pkgs.libx11 ];
     wrapperArgs = [
       "--prefix" "LD_LIBRARY_PATH" ":" "${pkgs.vulkan-loader}/lib"
       "--prefix" "PATH" ":" (pkgs.lib.makeBinPath [ pkgs.networkmanager pkgs.zenity ])
