@@ -35,7 +35,12 @@ BackgroundJobCompletionKind runVpnJob(BackgroundJobWork work, BackgroundJobCance
 	VpnJobWork job = (VpnJobWork)work;
 	if (cancellation.requested()) { return BACKGROUND_JOB_CANCELLED; }
 	if (job.kind == VPN_JOB_CHOOSE) {
-		ChildProcess.run("/proc/self/exe", ["choose"]);
+		ExecResult asked = ChildProcess.run("/proc/self/exe", ["choose"]);
+		if (!asked.ok()) {
+			string message = asked.stderr().trim();
+			job.problem = message.isEmpty() ? "The file chooser failed" : message;
+			job.hasProblem = true;
+		}
 		job.file = job.settings.file();
 		job.state = job.tunnel.state();
 		return BACKGROUND_JOB_COMPLETED;
@@ -180,7 +185,10 @@ class VpnWindow implements IApplicationWork {
 				self.toggleInFlight = false;
 				self.problem = job.hasProblem ? job.problem : "";
 			}
-			else if (job.kind == VPN_JOB_CHOOSE) { self.chooserInFlight = false; }
+			else if (job.kind == VPN_JOB_CHOOSE) {
+				self.chooserInFlight = false;
+				self.problem = job.hasProblem ? job.problem : "";
+			}
 			self.file = job.file;
 			self.state = job.state;
 			updated = true;

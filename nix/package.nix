@@ -7,7 +7,7 @@ let
   };
 in rec {
   # The program: the window when it is given no command. It asks NetworkManager for the tunnel through nmcli
-  # and the desktop for a file through zenity.
+  # and the desktop for a file through btrc's GUI.chooseFile.
   vpn = build {
     name = "vpn";
     inherit src;
@@ -16,7 +16,7 @@ in rec {
     buildInputs = [ pkgs.gtk4 pkgs.wayland pkgs.libx11 ];
     wrapperArgs = [
       "--prefix" "LD_LIBRARY_PATH" ":" "${pkgs.vulkan-loader}/lib"
-      "--prefix" "PATH" ":" (pkgs.lib.makeBinPath [ pkgs.networkmanager pkgs.zenity ])
+      "--prefix" "PATH" ":" (pkgs.lib.makeBinPath [ pkgs.networkmanager ])
     ];
   };
   # The icon as Steam and other launchers that take no SVG want it.

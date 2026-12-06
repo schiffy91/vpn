@@ -1,7 +1,7 @@
 import Library.Interop.Callback;
 import Library.System.Terminal.Console;
 import Library.UI.Native;
-import Library.System.Process;
+import Library.UI.Native.IFilePicker;
 
 import ./Settings.btrc;
 import ./Tunnel.btrc;
@@ -11,8 +11,14 @@ string usage() { return "vpn                the window\n" + "vpn status         
 
 // The desktop's own file chooser. "" when it was closed without a choice.
 string ask() {
-	ExecResult asked = ChildProcess.run("zenity", ["--file-selection", "--title=Choose your WireGuard file", "--file-filter=WireGuard files (*.conf) | *.conf", "--file-filter=All files | *"]);
-	return asked.ok() ? asked.trimmed() : "";
+	GUI.initialize();
+	try {
+		Vector<FilePickerFilter> filters = [FilePickerFilter("WireGuard files", ["conf"])];
+		Vector<string>? chosen = GUI.chooseFile(FilePickerRequest.openFile("Choose your WireGuard file", "", filters));
+		return chosen != null && chosen.length > 0 ? chosen.get(0) : "";
+	} finally {
+		GUI.close();
+	}
 }
 
 void window(Settings settings, Tunnel tunnel) {
