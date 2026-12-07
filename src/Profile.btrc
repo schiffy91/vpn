@@ -1,0 +1,215 @@
+import Library.Core.Collections.Vector;
+import Library.Core.Text.Strings;
+import Library.System.FileSystem;
+import Library.System.FileSystem.IO;
+
+// Concise, user-facing failure text produced from raw Tunnel / nmcli errors.
+class NormalizedError {
+	public string headline;
+	public string cause;
+	public string fullText;
+
+	public NormalizedError(string headline, string cause, string fullText) {
+		self.headline = headline;
+		self.cause = cause;
+		self.fullText = fullText;
+	}
+}
+
+// Non-sensitive metadata parsed locally from a WireGuard .conf file.
+// PrivateKey and PresharedKey are never read, stored, or surfaced in UI.
+class WireGuardProfile {
+	public string path;
+	public string name;
+	public string endpoint;
+	public string address;
+	public string routing;
+	public bool exists;
+	public bool hasEndpoint;
+
+	public WireGuardProfile(string path, string name, string endpoint, string address, string routing, bool exists, bool hasEndpoint) {
+		self.path = path;
+		self.name = name;
+		self.endpoint = endpoint;
+		self.address = address;
+		self.routing = routing;
+		self.exists = exists;
+		self.hasEndpoint = hasEndpoint;
+	}
+
+	public bool configured() { return !self.path.isEmpty(); }
+
+	class WireGuardProfile empty() { return WireGuardProfile("", "", "Not specified", "Not specified", "Not specified", false, false); }
+
+	// Clean profile display name derived from the filename stem (strips directory and .conf).
+	class string displayNameForPath(string path) {
+		if (path.isEmpty()) { return ""; }
+		string base = PathTools.basename(path);
+		if (base.toLower().endsWith(".conf") && base.length > 5) {
+			return base.substring(0, base.length - 5);
+		}
+		return base;
+	}
+
+	// Summarizes AllowedIPs into either "All traffic" or a concise split-tunnel description.
+	class string summarizeRouting(string allowedIps) {
+		if (allowedIps.trim().isEmpty()) { return "Not specified"; }
+		Vector<string> parts = Strings.split(allowedIps, ",");
+		Vector<string> cidrs = [];
+		for rawPart in parts {
+			string entry = rawPart.trim();
+			if (entry.isEmpty()) { continue; }
+			if (entry == "0.0.0.0/0" || entry == "::/0") { return "All traffic"; }
+			if (!cidrs.contains(entry)) { cidrs.push(entry); }
+		}
+		if (cidrs.isEmpty()) { return "Not specified"; }
+		if (cidrs.length == 1) { return f"Split tunnel ({cidrs.get(0)})"; }
+		return f"Split tunnel ({cidrs.get(0)}, +{cidrs.length - 1} more)";
+	}
+
+	private class string stripComment(string line) {
+		int hash = line.indexOf("#");
+		int semi = line.indexOf(";");
+		int cut = -1;
+		if (hash >= 0 && semi >= 0) { cut = hash < semi ? hash : semi; }
+		else if (hash >= 0) { cut = hash; }
+		else if (semi >= 0) { cut = semi; }
+		return cut >= 0 ? line.substring(0, cut).trim() : line.trim();
+	}
+
+	class WireGuardProfile fromText(string path, string content, bool exists = true) {
+		if (path.isEmpty()) { return WireGuardProfile.empty(); }
+		string name = WireGuardProfile.displayNameForPath(path);
+		string endpoint = "";
+		string address = "";
+		Vector<string> allowedGroups = [];
+		string section = "";
+		Vector<string> lines = Strings.split(content, "\n");
+		for rawLine in lines {
+			string line = WireGuardProfile.stripComment(rawLine);
+			if (line.isEmpty()) { continue; }
+			if (line.startsWith("[") && line.endsWith("]") && line.length >= 2) {
+				section = line.substring(1, line.length - 2).trim().toLower();
+				continue;
+			}
+			int eq = line.indexOf("=");
+			if (eq <= 0) { continue; }
+			string key = line.substring(0, eq).trim().toLower();
+			string value = line.substring(eq + 1, line.length - eq - 1).trim();
+			if (value.isEmpty()) { continue; }
+			if (section == "interface") {
+				if (key == "address" && address.isEmpty()) {
+					Vector<string> addrs = Strings.split(value, ",");
+					Vector<string> cleaned = [];
+					for item in addrs {
+						string trimmed = item.trim();
+						if (!trimmed.isEmpty()) { cleaned.push(trimmed); }
+					}
+					address = Strings.join(cleaned, ", ");
+				}
+			} else if (section == "peer") {
+				if (key == "endpoint" && endpoint.isEmpty()) { endpoint = value; }
+				else if (key == "allowedips") { allowedGroups.push(value); }
+			}
+		}
+		bool hasEndpoint = !endpoint.isEmpty();
+		string resolvedEndpoint = hasEndpoint ? endpoint : "Not specified";
+		string resolvedAddress = !address.isEmpty() ? address : "Not specified";
+		string resolvedRouting = WireGuardProfile.summarizeRouting(Strings.join(allowedGroups, ", "));
+		return WireGuardProfile(path, name, resolvedEndpoint, resolvedAddress, resolvedRouting, exists, hasEndpoint);
+	}
+
+	class WireGuardProfile fromFile(string path) {
+		if (path.isEmpty()) { return WireGuardProfile.empty(); }
+		string name = WireGuardProfile.displayNameForPath(path);
+		if (!FileSystem.isFile(path)) {
+			return WireGuardProfile(path, name, "File not found", "Unavailable", "Unavailable", false, false);
+		}
+		try {
+			string content = Path.readAll(path);
+			return WireGuardProfile.fromText(path, content, true);
+		} catch (string ignored) {
+			return WireGuardProfile(path, name, "Unreadable file", "Unavailable", "Unavailable", false, false);
+		}
+	}
+
+	private class string twoDigits(long long value) { return value < 10LL ? f"0{value}" : f"{value}"; }
+
+	// Formats connected uptime as tabular HH:MM:SS.
+	class string formatUptime(long long elapsedSeconds) {
+		long long safe = elapsedSeconds < 0LL ? 0LL : elapsedSeconds;
+		long long hours = safe / 3600LL;
+		long long minutes = (safe % 3600LL) / 60LL;
+		long long seconds = safe % 60LL;
+		return f"{WireGuardProfile.twoDigits(hours)}:{WireGuardProfile.twoDigits(minutes)}:{WireGuardProfile.twoDigits(seconds)}";
+	}
+
+	private class string collapseWhitespace(string text) {
+		Vector<string> words = [];
+		string current = "";
+		for (int index = 0; index < text.length; index++) {
+			char ch = text[index];
+			bool space = ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+			if (space) {
+				if (!current.isEmpty()) { words.push(current); current = ""; }
+			} else {
+				current = current + text.substring(index, 1);
+			}
+		}
+		if (!current.isEmpty()) { words.push(current); }
+		return Strings.join(words, " ");
+	}
+
+	private class string stripPrefixIgnoreCase(string text, string prefix) {
+		if (text.length < prefix.length) { return text; }
+		if (text.substring(0, prefix.length).toLower() == prefix.toLower()) {
+			return text.substring(prefix.length, text.length - prefix.length).trim();
+		}
+		return text;
+	}
+
+	// Strips duplicate Tunnel / nmcli error prefixes into a concise headline and 1-line cause.
+	class NormalizedError normalizeError(string raw) {
+		string collapsed = WireGuardProfile.collapseWhitespace(raw);
+		if (collapsed.isEmpty()) {
+			return NormalizedError("Connection failed", "Unable to establish the WireGuard tunnel.", "Connection failed: Unable to establish the WireGuard tunnel.");
+		}
+		string headline = "Connection failed";
+		string cause = collapsed;
+		if (cause.toLower().startsWith("networkmanager did not take ")) {
+			headline = "Invalid configuration";
+			int colon = cause.indexOf(": ");
+			if (colon >= 0 && colon + 2 < cause.length) {
+				cause = cause.substring(colon + 2, cause.length - colon - 2).trim();
+			}
+		} else if (cause.endsWith(" is not there")) {
+			headline = "Configuration file missing";
+		} else if (cause.toLower().startsWith("choose a wireguard file")) {
+			headline = "No configuration selected";
+		} else if (cause.toLower().startsWith("cannot write ")) {
+			headline = "Permission error";
+		}
+		Vector<string> prefixes = [
+			"the tunnel did not come up:",
+			"error:",
+			"connection activation failed:",
+			"failed to activate connection:"
+		];
+		bool changed = true;
+		while (changed) {
+			changed = false;
+			for prefix in prefixes {
+				string next = WireGuardProfile.stripPrefixIgnoreCase(cause, prefix);
+				if (next != cause) {
+					cause = next;
+					changed = true;
+				}
+			}
+		}
+		if (cause.isEmpty()) { cause = "Unable to establish the WireGuard tunnel."; }
+		string first = cause.substring(0, 1).toUpper();
+		if (cause.length > 1) { cause = first + cause.substring(1, cause.length - 1); }
+		else { cause = first; }
+		return NormalizedError(headline, cause, f"{headline}: {cause}");
+	}
+}

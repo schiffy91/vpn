@@ -1,27 +1,101 @@
+import Library.Media.Image;
 import Library.System.FileSystem;
 import Library.System.FileSystem.IO;
 import Library.Testing;
+
+import vpn.Icon;
+import vpn.Profile;
 import vpn.Settings;
 
+void testSettings() {
+	var directory = TestDir();
+	try {
+		var settings = Settings(directory.join("vpn"));
+		Expect.strEq(settings.file(), "", "nothing is chosen before a choice is made");
+		settings.choose("/keys/home.conf");
+		Expect.strEq(Settings(directory.join("vpn")).file(), "/keys/home.conf", "a choice outlives the program");
+		Expect.contains(Path.readAll(settings.location()), "\"file\": \"/keys/home.conf\"");
+		Expect.intEq(FileSystem.stat(settings.location()).permissions(), 0o600, "the configuration is its owner's alone");
+		settings.choose("relative.conf");
+		Expect.isTrue(settings.file().startsWith("/") && settings.file().endsWith("/relative.conf"), "a relative name is kept as the whole path");
+		bool refused = false;
+		try { settings.choose(""); } catch (string error) { refused = error == "No file was named"; }
+		Expect.isTrue(refused, "an empty name is refused");
+		directory.writeFile("vpn/config.json", "{ not json");
+		Expect.strEq(settings.file(), "", "a configuration that cannot be read counts as no choice");
+		directory.writeFile("vpn/config.json", "{\"file\": 7}");
+		Expect.strEq(settings.file(), "", "a file that is not text counts as no choice");
+	} finally { directory.cleanup(); }
+}
+
+void testProfileParsing() {
+	Expect.strEq(WireGuardProfile.displayNameForPath("/Users/demo/WireGuard/home-office-wg0.conf"), "home-office-wg0", "strips directory and .conf");
+	Expect.strEq(WireGuardProfile.displayNameForPath("/tmp/My Home.CONF"), "My Home", "strips uppercase .CONF");
+	Expect.strEq(WireGuardProfile.displayNameForPath("/tmp/wg0"), "wg0", "keeps name without extension");
+
+	string secretKey = "SUPER_SECRET_PRIVATE_KEY_DO_NOT_LEAK_42=";
+	string preshared = "SUPER_SECRET_PSK_99=";
+	string fullConf = f"[Interface]\nPrivateKey = {secretKey}\nAddress = 10.100.0.2/24\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = pub123\nPresharedKey = {preshared}\nEndpoint = 203.0.113.10:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n";
+	var parsed = WireGuardProfile.fromText("/Users/demo/WireGuard/home-office-wg0.conf", fullConf);
+	Expect.isTrue(parsed.configured(), "parsed profile is configured");
+	Expect.isTrue(parsed.hasEndpoint, "parsed profile records endpoint presence");
+	Expect.strEq(parsed.name, "home-office-wg0", "clean profile stem");
+	Expect.strEq(parsed.endpoint, "203.0.113.10:51820", "extracts peer endpoint");
+	Expect.strEq(parsed.address, "10.100.0.2/24", "extracts interface address");
+	Expect.strEq(parsed.routing, "All traffic", "0.0.0.0/0 maps to All traffic");
+
+	string combined = parsed.name + "|" + parsed.endpoint + "|" + parsed.address + "|" + parsed.routing;
+	Expect.isFalse(combined.contains(secretKey), "private key is never exposed");
+	Expect.isFalse(combined.contains(preshared), "preshared key is never exposed");
+
+	string splitConf = "[Interface]\nAddress = 10.50.0.4/32\n[Peer]\nEndpoint = vpn.example.net:51820 # home gateway\nAllowedIPs = 10.50.0.0/24, 192.168.10.0/24\n";
+	var split = WireGuardProfile.fromText("/etc/wg/corp.conf", splitConf);
+	Expect.strEq(split.endpoint, "vpn.example.net:51820", "strips inline comments from endpoint");
+	Expect.strEq(split.routing, "Split tunnel (10.50.0.0/24, +1 more)", "summarizes multiple split-tunnel CIDRs");
+
+	Expect.strEq(WireGuardProfile.summarizeRouting("10.100.0.0/24"), "Split tunnel (10.100.0.0/24)", "single split-tunnel CIDR");
+	Expect.strEq(WireGuardProfile.summarizeRouting("::/0"), "All traffic", "IPv6 default route counts as All traffic");
+	Expect.strEq(WireGuardProfile.summarizeRouting(""), "Not specified", "empty AllowedIPs");
+
+	var missing = WireGuardProfile.fromFile("/nonexistent/path/missing-wg0.conf");
+	Expect.isTrue(missing.configured(), "missing file still preserves path");
+	Expect.isFalse(missing.exists, "missing file reports exists=false");
+	Expect.strEq(missing.name, "missing-wg0", "missing file keeps stem");
+	Expect.strEq(missing.endpoint, "File not found", "missing file reports File not found");
+}
+
+void testErrorNormalizationAndUptime() {
+	var norm = WireGuardProfile.normalizeError("The tunnel did not come up: Error: Connection activation failed: WireGuard peer handshake timed out (endpoint 203.0.113.10:51820 unreachable).");
+	Expect.strEq(norm.headline, "Connection failed", "extracts concise headline");
+	Expect.strEq(norm.cause, "WireGuard peer handshake timed out (endpoint 203.0.113.10:51820 unreachable).", "strips duplicate error prefixes");
+	Expect.isFalse(norm.cause.contains("The tunnel did not come up:"), "no raw tunnel prefix");
+	Expect.isFalse(norm.cause.contains("Error:"), "no duplicate Error: prefix");
+
+	var invalid = WireGuardProfile.normalizeError("NetworkManager did not take /tmp/bad.conf: Error: invalid WireGuard key");
+	Expect.strEq(invalid.headline, "Invalid configuration", "classifies invalid config headline");
+	Expect.strEq(invalid.cause, "Invalid WireGuard key", "cleans and capitalizes cause");
+
+	Expect.strEq(WireGuardProfile.formatUptime(-5LL), "00:00:00", "clamps negative uptime");
+	Expect.strEq(WireGuardProfile.formatUptime(0LL), "00:00:00", "formats zero uptime");
+	Expect.strEq(WireGuardProfile.formatUptime(765LL), "00:12:45", "formats mm:ss uptime");
+	Expect.strEq(WireGuardProfile.formatUptime(3661LL), "01:01:01", "formats hh:mm:ss uptime");
+}
+
+void testShieldIcons() {
+	var icons = ShieldIcons();
+	Expect.intEq(icons.disconnectedHero.width, 72, "2x disconnected badge width");
+	Expect.intEq(icons.disconnectedHero.height, 72, "2x disconnected badge height");
+	Expect.intEq(icons.connectingHero.width, 72, "2x connecting badge width");
+	Expect.intEq(icons.connectedHero.width, 72, "2x connected badge width");
+	Expect.isFalse(icons.connectedHero.diff(icons.disconnectedHero).exact(), "connected shield differs visually from disconnected shield");
+	Expect.isFalse(icons.connectingHero.diff(icons.disconnectedHero).exact(), "connecting shield differs visually from disconnected shield");
+}
+
 int main() {
-    var directory = TestDir();
-    try {
-        var settings = Settings(directory.join("vpn"));
-        Expect.strEq(settings.file(), "", "nothing is chosen before a choice is made");
-        settings.choose("/keys/home.conf");
-        Expect.strEq(Settings(directory.join("vpn")).file(), "/keys/home.conf", "a choice outlives the program");
-        Expect.contains(Path.readAll(settings.location()), "\"file\": \"/keys/home.conf\"");
-        Expect.intEq(FileSystem.stat(settings.location()).permissions(), 0o600, "the configuration is its owner's alone");
-        settings.choose("relative.conf");
-        Expect.isTrue(settings.file().startsWith("/") && settings.file().endsWith("/relative.conf"), "a relative name is kept as the whole path");
-        bool refused = false;
-        try { settings.choose(""); } catch (string error) { refused = error == "No file was named"; }
-        Expect.isTrue(refused, "an empty name is refused");
-        directory.writeFile("vpn/config.json", "{ not json");
-        Expect.strEq(settings.file(), "", "a configuration that cannot be read counts as no choice");
-        directory.writeFile("vpn/config.json", "{\"file\": 7}");
-        Expect.strEq(settings.file(), "", "a file that is not text counts as no choice");
-    } finally { directory.cleanup(); }
-    print("PASS: the chosen file is remembered, private, absolute and survives a damaged configuration");
-    return 0;
+	testSettings();
+	testProfileParsing();
+	testErrorNormalizationAndUptime();
+	testShieldIcons();
+	print("PASS: settings, WireGuard profile parser, error normalizer, uptime formatter, and 2x shield icons");
+	return 0;
 }

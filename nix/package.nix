@@ -11,7 +11,10 @@ in rec {
   vpn = build {
     name = "vpn";
     inherit src;
-    programs.vpn = "Main.btrc";
+    programs = {
+      vpn = "Main.btrc";
+      vpn-tray = "TrayMain.btrc";
+    };
     linkPlan = true;
     buildInputs = [ pkgs.gtk4 pkgs.wayland pkgs.libx11 ];
     wrapperArgs = [

@@ -3,6 +3,10 @@ manifest-version = 1
 [package]
 name = "vpn"
 exports = [
+	"Clipboard",
+	"Icon",
+	"Profile",
 	"Settings",
-	"Tunnel"
+	"Tunnel",
+	"Window"
 ]

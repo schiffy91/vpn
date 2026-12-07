@@ -5,45 +5,51 @@ import Library.System.Process;
 
 enum TunnelState { TUNNEL_DOWN, TUNNEL_STARTING, TUNNEL_UP };
 
+interface ITunnel {
+	TunnelState state();
+	void connect(string file);
+	void disconnect();
+}
+
 // The tunnel is a NetworkManager profile that exists only while it is wanted. Connecting reads the owner's
 // WireGuard file into a profile kept in memory, never under /etc; disconnecting deletes the profile.
-class Tunnel {
-    private string profile;  // the profile's name, and its interface's
+class Tunnel implements ITunnel {
+	private string profile;  // the profile's name, and its interface's
 
-    public Tunnel(string profile = "vpn") { self.profile = profile; }
+	public Tunnel(string profile = "vpn") { self.profile = profile; }
 
-    private ExecResult nmcli(Vector<string> arguments) { return ChildProcess.run("nmcli", arguments, timeoutMilliseconds=45000); }
+	private ExecResult nmcli(Vector<string> arguments) { return ChildProcess.run("nmcli", arguments, timeoutMilliseconds=45000); }
 
-    public TunnelState state() {
-        ExecResult shown = self.nmcli(["-g", "GENERAL.STATE", "connection", "show", self.profile]);
-        if (!shown.ok()) { return TUNNEL_DOWN; }
-        string state = shown.trimmed();
-        if (state == "activated") { return TUNNEL_UP; }
-        return state == "activating" ? TUNNEL_STARTING : TUNNEL_DOWN;
-    }
+	public TunnelState state() {
+		ExecResult shown = self.nmcli(["-g", "GENERAL.STATE", "connection", "show", self.profile]);
+		if (!shown.ok()) { return TUNNEL_DOWN; }
+		string state = shown.trimmed();
+		if (state == "activated") { return TUNNEL_UP; }
+		return state == "activating" ? TUNNEL_STARTING : TUNNEL_DOWN;
+	}
 
-    // nmcli names the profile and its interface after the file it reads, so it reads a copy with that name.
-    // The copy holds the key: it is the user's alone and is gone once NetworkManager has read it.
-    private ExecResult read(string file) {
-        string directory = PathTools.join(Environment.get("XDG_RUNTIME_DIR", "/run"), "vpn");
-        string copy = PathTools.join(directory, self.profile + ".conf");
-        if (FileSystem.mkdirp(directory, 0o700) != 0 || !FileSystem.writeAtomic(copy, Path.readAll(file), 0o600)) { throw f"Cannot write {copy}"; }
-        try { return self.nmcli(["connection", "import", "--temporary", "type", "wireguard", "file", copy]); }
-        finally { FileSystem.removeFile(copy); }
-    }
+	// nmcli names the profile and its interface after the file it reads, so it reads a copy with that name.
+	// The copy holds the key: it is the user's alone and is gone once NetworkManager has read it.
+	private ExecResult read(string file) {
+		string directory = PathTools.join(Environment.get("XDG_RUNTIME_DIR", "/run"), "vpn");
+		string copy = PathTools.join(directory, self.profile + ".conf");
+		if (FileSystem.mkdirp(directory, 0o700) != 0 || !FileSystem.writeAtomic(copy, Path.readAll(file), 0o600)) { throw f"Cannot write {copy}"; }
+		try { return self.nmcli(["connection", "import", "--temporary", "type", "wireguard", "file", copy]); }
+		finally { FileSystem.removeFile(copy); }
+	}
 
-    public void connect(string file) {
-        if (file.isEmpty()) { throw "Choose a WireGuard file first"; }
-        if (!FileSystem.isFile(file)) { throw f"{file} is not there"; }
-        self.disconnect();
-        ExecResult taken = self.read(file);
-        if (!taken.ok()) { throw f"NetworkManager did not take {file}: {taken.stderr().trim()}"; }
-        ExecResult raised = self.nmcli(["connection", "up", self.profile]);
-        if (!raised.ok()) {
-            self.disconnect();
-            throw f"The tunnel did not come up: {raised.stderr().trim()}";
-        }
-    }
+	public void connect(string file) {
+		if (file.isEmpty()) { throw "Choose a WireGuard file first"; }
+		if (!FileSystem.isFile(file)) { throw f"{file} is not there"; }
+		self.disconnect();
+		ExecResult taken = self.read(file);
+		if (!taken.ok()) { throw f"NetworkManager did not take {file}: {taken.stderr().trim()}"; }
+		ExecResult raised = self.nmcli(["connection", "up", self.profile]);
+		if (!raised.ok()) {
+			self.disconnect();
+			throw f"The tunnel did not come up: {raised.stderr().trim()}";
+		}
+	}
 
-    public void disconnect() { self.nmcli(["connection", "delete", self.profile]); }
+	public void disconnect() { self.nmcli(["connection", "delete", self.profile]); }
 }

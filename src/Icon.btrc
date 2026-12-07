@@ -1,0 +1,221 @@
+import Library.Core.Bytes;
+import Library.Core.Math;
+import Library.Media.Image;
+import Library.Media.Image.PNG;
+import Library.System.FileSystem;
+import Library.System.FileSystem.ApplicationDirectories;
+import Library.System.Platform;
+import Library.UI.Canvas;
+
+enum ShieldTone {
+	SHIELD_TONE_DISCONNECTED,
+	SHIELD_TONE_CONNECTING,
+	SHIELD_TONE_CONNECTED
+};
+
+// Rasterizes the WireGuard shield emblem at 2x resolution via Library.UI.Canvas
+// and caches crisp 2x PNG tray icons per tunnel state.
+class ShieldIcons {
+	public Image disconnectedHero;
+	public Image connectingHero;
+	public Image connectedHero;
+	public string trayDisconnectedPath = "";
+	public string trayConnectingPath = "";
+	public string trayConnectedPath = "";
+
+	public ShieldIcons() {
+		self.disconnectedHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_DISCONNECTED);
+		self.connectingHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_CONNECTING);
+		self.connectedHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_CONNECTED);
+	}
+
+	public Image heroFor(ShieldTone tone) {
+		if (tone == SHIELD_TONE_CONNECTED) { return self.connectedHero; }
+		if (tone == SHIELD_TONE_CONNECTING) { return self.connectingHero; }
+		return self.disconnectedHero;
+	}
+
+	public string trayPathFor(ShieldTone tone) {
+		if (tone == SHIELD_TONE_CONNECTED) { return self.trayConnectedPath; }
+		if (tone == SHIELD_TONE_CONNECTING) { return self.trayConnectingPath; }
+		return self.trayDisconnectedPath;
+	}
+
+	// Writes 36x36 (18x18 @ 2x) PNG files for SystemTray.setIcon into user cache dir.
+	public void prepareTrayIcons() {
+		string cacheDir = ShieldIcons.cacheDirectory();
+		if (cacheDir.isEmpty()) { return; }
+		try {
+			if (FileSystem.mkdirp(cacheDir, 0o700) != 0) { return; }
+			string disconnectedFile = PathTools.join(cacheDir, "vpn-tray-disconnected-template.png");
+			string connectingFile = PathTools.join(cacheDir, "vpn-tray-connecting.png");
+			string connectedFile = PathTools.join(cacheDir, "vpn-tray-connected.png");
+			if (ShieldIcons.writePng(disconnectedFile, ShieldIcons.rasterizeShield(36, RGBA(230, 234, 240, 255), RGBA(210, 214, 222, 255), true))) {
+				self.trayDisconnectedPath = disconnectedFile;
+			}
+			if (ShieldIcons.writePng(connectingFile, ShieldIcons.rasterizeShield(36, RGBA(255, 190, 79, 255), RGBA(218, 138, 16, 255), false))) {
+				self.trayConnectingPath = connectingFile;
+			}
+			if (ShieldIcons.writePng(connectedFile, ShieldIcons.rasterizeShield(36, RGBA(68, 216, 106, 255), RGBA(36, 168, 72, 255), false))) {
+				self.trayConnectedPath = connectedFile;
+			}
+		} catch (string ignored) {}
+	}
+
+	private class string cacheDirectory() {
+		var resolved = ApplicationDirectories.resolveStandard();
+		if (resolved.ok()) {
+			return PathTools.join(resolved.value().cacheRoot(), "vpn");
+		}
+		string runtime = Environment.get("XDG_RUNTIME_DIR", "");
+		if (!runtime.isEmpty()) { return PathTools.join(runtime, "vpn"); }
+		return "";
+	}
+
+	private class bool writePng(string path, Image image) {
+		Bytes encoded = PNG.encode(image);
+		return FileSystem.writeAtomicBytes(path, encoded, 0o600);
+	}
+
+	// Evaluates the right half-width of the SVG shield contour at y in [18..240] (viewBox 0..256).
+	private class double shieldHalfWidth(double y) {
+		if (y < 18.0 || y > 240.0) { return -1.0; }
+		if (y <= 52.0) {
+			return (y - 18.0) * (94.0 / 34.0);
+		}
+		if (y <= 122.0) {
+			return 94.0;
+		}
+		// Cubic Bezier from (222, 122) -> (222, 178) -> (184, 220) -> (128, 240).
+		double lo = 0.0;
+		double hi = 1.0;
+		for (int step = 0; step < 10; step++) {
+			double mid = 0.5 * (lo + hi);
+			double inv = 1.0 - mid;
+			double by = inv * inv * inv * 122.0 + 3.0 * inv * inv * mid * 178.0 + 3.0 * inv * mid * mid * 220.0 + mid * mid * mid * 240.0;
+			if (by < y) { lo = mid; } else { hi = mid; }
+		}
+		double t = 0.5 * (lo + hi);
+		double inv = 1.0 - t;
+		double bx = inv * inv * inv * 222.0 + 3.0 * inv * inv * t * 222.0 + 3.0 * inv * t * t * 184.0 + t * t * t * 128.0;
+		return bx - 128.0;
+	}
+
+	private class double innerShieldHalfWidth(double y) {
+		if (y < 40.0 || y > 217.0) { return -1.0; }
+		if (y <= 67.0) {
+			return (y - 40.0) * (74.0 / 27.0);
+		}
+		if (y <= 122.0) {
+			return 74.0;
+		}
+		double lo = 0.0;
+		double hi = 1.0;
+		for (int step = 0; step < 10; step++) {
+			double mid = 0.5 * (lo + hi);
+			double inv = 1.0 - mid;
+			double by = inv * inv * inv * 122.0 + 3.0 * inv * inv * mid * 166.0 + 3.0 * inv * mid * mid * 199.0 + mid * mid * mid * 217.0;
+			if (by < y) { lo = mid; } else { hi = mid; }
+		}
+		double t = 0.5 * (lo + hi);
+		double inv = 1.0 - t;
+		double bx = inv * inv * inv * 202.0 + 3.0 * inv * inv * t * 202.0 + 3.0 * inv * t * t * 173.0 + t * t * t * 128.0;
+		return bx - 128.0;
+	}
+
+	private class bool inKeyhole(double x, double y) {
+		double dx = x - 128.0;
+		double dy = y - 108.0;
+		if (dx * dx + dy * dy <= 25.0 * 25.0) { return true; }
+		if (y >= 122.0 && y <= 176.0) {
+			double t = (y - 122.0) / 54.0;
+			double half = 13.5 + t * 8.5;
+			if (Math.abs(dx) <= half) { return true; }
+		}
+		return false;
+	}
+
+	// 4x4 supersampled shield-with-keyhole matching assets/icon.svg.
+	class Image rasterizeShield(int size, RGBA topColor, RGBA bottomColor, bool cutoutKeyhole) {
+		Image image = Image(size, size);
+		image.fill(RGBA(0, 0, 0, 0));
+		double scale = 256.0 / (double)size;
+		for (int py = 0; py < size; py++) {
+			for (int px = 0; px < size; px++) {
+				double sumR = 0.0;
+				double sumG = 0.0;
+				double sumB = 0.0;
+				double sumA = 0.0;
+				for (int sy = 0; sy < 4; sy++) {
+					double y = ((double)py + ((double)sy + 0.5) * 0.25) * scale;
+					double outerHw = ShieldIcons.shieldHalfWidth(y);
+					if (outerHw < 0.0) { continue; }
+					double innerHw = ShieldIcons.innerShieldHalfWidth(y);
+					double gradT = (y - 18.0) / 222.0;
+					if (gradT < 0.0) { gradT = 0.0; }
+					if (gradT > 1.0) { gradT = 1.0; }
+					double baseR = (double)topColor.red + ((double)bottomColor.red - (double)topColor.red) * gradT;
+					double baseG = (double)topColor.green + ((double)bottomColor.green - (double)topColor.green) * gradT;
+					double baseB = (double)topColor.blue + ((double)bottomColor.blue - (double)topColor.blue) * gradT;
+					for (int sx = 0; sx < 4; sx++) {
+						double x = ((double)px + ((double)sx + 0.5) * 0.25) * scale;
+						double absDx = Math.abs(x - 128.0);
+						if (absDx > outerHw) { continue; }
+						bool hole = ShieldIcons.inKeyhole(x, y);
+						if (hole && cutoutKeyhole) { continue; }
+						double r = baseR;
+						double g = baseG;
+						double b = baseB;
+						if (hole) {
+							r = 255.0;
+							g = 255.0;
+							b = 255.0;
+						} else if (innerHw >= 0.0 && Math.abs(absDx - innerHw) <= 3.2) {
+							r = r + (255.0 - r) * 0.32;
+							g = g + (255.0 - g) * 0.32;
+							b = b + (255.0 - b) * 0.32;
+						} else if (y >= 38.0 && y <= 44.5 && absDx <= innerHw + 2.0) {
+							r = r + (255.0 - r) * 0.32;
+							g = g + (255.0 - g) * 0.32;
+							b = b + (255.0 - b) * 0.32;
+						}
+						sumR = sumR + r;
+						sumG = sumG + g;
+						sumB = sumB + b;
+						sumA = sumA + 1.0;
+					}
+				}
+				if (sumA > 0.0) {
+					int red = (int)Math.round(sumR / sumA);
+					int green = (int)Math.round(sumG / sumA);
+					int blue = (int)Math.round(sumB / sumA);
+					int alpha = (int)Math.round((sumA / 16.0) * 255.0);
+					image.setRGBA(px, py, red, green, blue, alpha);
+				}
+			}
+		}
+		return image;
+	}
+
+	// Renders a 72x72 (36x36 @ 2x) rounded emblem badge via Library.UI.Canvas.
+	class Image renderHeroBadge(ShieldTone tone) {
+		RGBA topColor = RGBA(158, 166, 179, 255);
+		RGBA bottomColor = RGBA(116, 124, 138, 255);
+		string badgeCss = "width: 72px; height: 72px; padding: 10px; border-radius: 18px; background-color: #8E95A21F; border-color: #8E95A248; align-items: center";
+		if (tone == SHIELD_TONE_CONNECTED) {
+			topColor = RGBA(68, 216, 106, 255);
+			bottomColor = RGBA(36, 168, 72, 255);
+			badgeCss = "width: 72px; height: 72px; padding: 10px; border-radius: 18px; background-color: #34C75924; border-color: #34C75966; align-items: center";
+		} else if (tone == SHIELD_TONE_CONNECTING) {
+			topColor = RGBA(255, 190, 79, 255);
+			bottomColor = RGBA(218, 138, 16, 255);
+			badgeCss = "width: 72px; height: 72px; padding: 10px; border-radius: 18px; background-color: #F5A62324; border-color: #F5A62366; align-items: center";
+		}
+		Image shield = ShieldIcons.rasterizeShield(52, topColor, bottomColor, false);
+		UITheme theme = UITheme.dark();
+		theme.background = UIColor(32, 35, 41, 255);
+		UIElement badge = UIElement.column("shield-badge").style(badgeCss).child(UIElement.image("shield-glyph", shield, "VPN status"));
+		UIFrame frame = UIRenderer(theme).render(badge, 72, 72);
+		return frame.ok() ? frame.image : shield;
+	}
+}

@@ -11,10 +11,11 @@ string usage() { return "vpn                the window\n" + "vpn status         
 
 // The desktop's own file chooser. "" when it was closed without a choice.
 string ask() {
+	GUI.setAppName("VPN");
 	GUI.initialize();
 	try {
-		Vector<FilePickerFilter> filters = [FilePickerFilter("WireGuard files", ["conf"])];
-		Vector<string>? chosen = GUI.chooseFile(FilePickerRequest.openFile("Choose your WireGuard file", "", filters));
+		Vector<FilePickerFilter> filters = [FilePickerFilter("WireGuard Configuration", ["conf"])];
+		Vector<string>? chosen = GUI.chooseFile(FilePickerRequest.openFile("Choose WireGuard Configuration", "", filters));
 		return chosen != null && chosen.length > 0 ? chosen.get(0) : "";
 	} finally {
 		GUI.close();
@@ -22,6 +23,7 @@ string ask() {
 }
 
 void window(Settings settings, Tunnel tunnel) {
+	GUI.setAppName("VPN");
 	GUI.initialize();
 	var actions = CallbackScope();
 	VpnWindow? shown = null;

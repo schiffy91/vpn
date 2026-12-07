@@ -1,0 +1,21 @@
+import Library.System.Platform;
+import Library.System.Process;
+
+// Safe native clipboard write helper using platform stdin pipes (never argv).
+class Clipboard {
+	class bool copy(string text) {
+		if (text.isEmpty()) { return false; }
+		try {
+			if (Platform.isApple()) {
+				return ChildProcess.run("pbcopy", [], timeoutMilliseconds=3000, stdinData=text).ok();
+			}
+			if (!Environment.get("WAYLAND_DISPLAY", "").isEmpty()) {
+				if (ChildProcess.run("wl-copy", [], timeoutMilliseconds=3000, stdinData=text).ok()) { return true; }
+			}
+			if (ChildProcess.run("xclip", ["-selection", "clipboard"], timeoutMilliseconds=3000, stdinData=text).ok()) { return true; }
+			return ChildProcess.run("xsel", ["--clipboard", "--input"], timeoutMilliseconds=3000, stdinData=text).ok();
+		} catch (string ignored) {
+			return false;
+		}
+	}
+}

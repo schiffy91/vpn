@@ -1,0 +1,112 @@
+import Library.Core.Time.Timer;
+import Library.System.Terminal.Console;
+import Library.UI.Native.Tray;
+import Library.UI.Native.Tray.TrayModel;
+
+import ./Icon.btrc;
+import ./Profile.btrc;
+import ./Settings.btrc;
+import ./Tunnel.btrc;
+
+// Companion menu bar / system tray status item for VPN.
+// Lives in its own entrypoint because Library.UI.Native (MacOSMenu) and
+// Library.UI.Native.Tray (MacOSTray) currently declare conflicting ObjC
+// callback interfaces for -[NSMenuItem setTarget:].
+class VpnTrayStatus {
+	private Settings settings;
+	private ITunnel tunnel;
+	private ShieldIcons icons;
+	private SystemTray? tray = null;
+
+	public VpnTrayStatus(Settings settings, ITunnel tunnel) {
+		self.settings = settings;
+		self.tunnel = tunnel;
+		self.icons = ShieldIcons();
+		self.icons.prepareTrayIcons();
+	}
+
+	class string tipForState(TunnelState state, string profileName) {
+		if (state == TUNNEL_UP) {
+			return profileName.isEmpty() ? "VPN: Connected" : f"VPN: Connected ({profileName})";
+		}
+		if (state == TUNNEL_STARTING) { return "VPN: Connecting…"; }
+		return "VPN: Not connected";
+	}
+
+	class ShieldTone toneForState(TunnelState state) {
+		if (state == TUNNEL_UP) { return SHIELD_TONE_CONNECTED; }
+		if (state == TUNNEL_STARTING) { return SHIELD_TONE_CONNECTING; }
+		return SHIELD_TONE_DISCONNECTED;
+	}
+
+	public bool start() {
+		try {
+			var statusTray = SystemTray("VPN").tip("VPN: Not connected").item("Toggle VPN", "vpn toggle").item("Open VPN", "vpn").item("Quit", TraySignal.quit());
+			string initialIcon = self.icons.trayPathFor(SHIELD_TONE_DISCONNECTED);
+			if (!initialIcon.isEmpty()) { statusTray.icon(initialIcon); }
+			statusTray.show();
+			self.tray = statusTray;
+			self.sync();
+			return statusTray.available();
+		} catch (string ignored) {
+			self.tray = null;
+			return false;
+		}
+	}
+
+	public void sync() {
+		var statusTray = self.tray;
+		if (statusTray == null || !statusTray.available()) { return; }
+		string file = self.settings.file();
+		string name = WireGuardProfile.displayNameForPath(file);
+		TunnelState state = self.tunnel.state();
+		string tip = VpnTrayStatus.tipForState(state, name);
+		ShieldTone tone = VpnTrayStatus.toneForState(state);
+		statusTray.setTip(tip);
+		string iconPath = self.icons.trayPathFor(tone);
+		if (!iconPath.isEmpty()) { statusTray.setIcon(iconPath); }
+	}
+
+	public bool pumpOnce(int timeoutMs) {
+		var statusTray = self.tray;
+		if (statusTray == null || !statusTray.available()) { return false; }
+		return statusTray.pump(timeoutMs);
+	}
+
+	public void close() {
+		var statusTray = self.tray;
+		self.tray = null;
+		if (statusTray != null) {
+			try { statusTray.close(); } catch (string ignored) {}
+		}
+	}
+}
+
+int main(Vector<string> args) {
+	try {
+		bool once = args.length > 0 && args.get(0) == "--once";
+		var status = VpnTrayStatus(Settings.standard(), Tunnel());
+		if (!status.start()) { return 0; }
+		try {
+			if (once) {
+				status.sync();
+				status.pumpOnce(10);
+				return 0;
+			}
+			long long lastSync = MonotonicClock.milliseconds();
+			while (status.pumpOnce(250)) {
+				long long now = MonotonicClock.milliseconds();
+				if (now - lastSync >= 2000LL) {
+					status.sync();
+					lastSync = now;
+				}
+			}
+		} finally {
+			status.close();
+		}
+		return 0;
+	} catch (string error) {
+		Console.error(f"vpn-tray: {error}");
+		return 1;
+	}
+}

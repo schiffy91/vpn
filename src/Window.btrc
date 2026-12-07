@@ -1,220 +1,1145 @@
-import Library.UI.Native;
+import Library.Core.Collections.Vector;
+import Library.Core.Math;
+import Library.Core.Time.Timer;
 import Library.Interop.Callback;
+import Library.Media.Image;
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.UI.Native;
+import Library.UI.Native.App;
+import Library.UI.Native.BackgroundDispatch;
+import Library.UI.Native.IApplication;
 import Library.UI.Native.IButton;
+import Library.UI.Native.IFilePicker;
+import Library.UI.Native.IImageView;
 import Library.UI.Native.ILabel;
+import Library.UI.Native.IPanel;
+import Library.UI.Native.IProgressIndicator;
+import Library.UI.Native.IView;
 import Library.UI.Native.IWindow;
-import Library.System.Concurrency;
-import Library.System.Process;
+import Library.UI.Native.KeyChords;
+import Library.UI.Native.Menu;
 
+import ./Clipboard.btrc;
+import ./Icon.btrc;
+import ./Profile.btrc;
 import ./Settings.btrc;
 import ./Tunnel.btrc;
 
-enum VpnJobKind {
-	VPN_JOB_REFRESH,
-	VPN_JOB_TOGGLE,
-	VPN_JOB_CHOOSE
+enum VpnUiPhase {
+	VPN_UI_FIRST_RUN,
+	VPN_UI_DISCONNECTED,
+	VPN_UI_CONNECTING,
+	VPN_UI_CONNECTED,
+	VPN_UI_DISCONNECTING
 };
 
-class VpnJobWork extends BackgroundJobWork {
-	public VpnJobKind kind;
+enum VpnActionKind {
+	VPN_ACTION_NONE,
+	VPN_ACTION_CONNECT,
+	VPN_ACTION_DISCONNECT
+};
+
+enum VpnWorkKind {
+	VPN_WORK_REFRESH,
+	VPN_WORK_CONNECT,
+	VPN_WORK_DISCONNECT,
+	VPN_WORK_CHOOSE_SAVE
+};
+
+enum VpnMenuAction {
+	VPN_MENU_FILE_CHOOSE = 101,
+	VPN_MENU_FILE_CLOSE = 102,
+	VPN_MENU_TUNNEL_PRIMARY = 201,
+	VPN_MENU_TUNNEL_REFRESH = 202,
+	VPN_MENU_TUNNEL_COPY_ENDPOINT = 203,
+	VPN_MENU_TUNNEL_COPY_PATH = 204
+};
+
+// Off-UI-thread tunnel / settings / profile-parsing job executed via GUI.dispatchBackground.
+class VpnTunnelWork implements IBackgroundWork {
+	public VpnWorkKind kind;
+	public long long generation;
 	public Settings settings;
-	public Tunnel tunnel;
+	public ITunnel tunnel;
+	public string requestedFile;
 	public string file = "";
+	public WireGuardProfile profile = WireGuardProfile.empty();
 	public TunnelState state = TUNNEL_DOWN;
 	public string problem = "";
 	public bool hasProblem = false;
 
-	public VpnJobWork(VpnJobKind kind, Settings settings, Tunnel tunnel) {
+	public VpnTunnelWork(VpnWorkKind kind, long long generation, Settings settings, ITunnel tunnel, string requestedFile = "") {
 		self.kind = kind;
+		self.generation = generation;
 		self.settings = settings;
 		self.tunnel = tunnel;
+		self.requestedFile = requestedFile;
 	}
-}
 
-BackgroundJobCompletionKind runVpnJob(BackgroundJobWork work, BackgroundJobCancellation cancellation) {
-	VpnJobWork job = (VpnJobWork)work;
-	if (cancellation.requested()) { return BACKGROUND_JOB_CANCELLED; }
-	if (job.kind == VPN_JOB_CHOOSE) {
-		ExecResult asked = ChildProcess.run("/proc/self/exe", ["choose"]);
-		if (!asked.ok()) {
-			string message = asked.stderr().trim();
-			job.problem = message.isEmpty() ? "The file chooser failed" : message;
-			job.hasProblem = true;
+	public void run() {
+		if (self.kind == VPN_WORK_CHOOSE_SAVE) {
+			try { self.settings.choose(self.requestedFile); }
+			catch (string error) { self.problem = error; self.hasProblem = true; }
+		} else if (self.kind == VPN_WORK_CONNECT) {
+			try {
+				string target = self.requestedFile.isEmpty() ? self.settings.file() : self.requestedFile;
+				self.tunnel.connect(target);
+			} catch (string error) {
+				self.problem = error;
+				self.hasProblem = true;
+			}
+		} else if (self.kind == VPN_WORK_DISCONNECT) {
+			try { self.tunnel.disconnect(); }
+			catch (string error) { self.problem = error; self.hasProblem = true; }
 		}
-		job.file = job.settings.file();
-		job.state = job.tunnel.state();
-		return BACKGROUND_JOB_COMPLETED;
+		self.file = self.settings.file();
+		self.profile = WireGuardProfile.fromFile(self.file);
+		self.state = self.tunnel.state();
 	}
-	if (job.kind == VPN_JOB_TOGGLE) {
-		try {
-			if (job.tunnel.state() == TUNNEL_DOWN) { job.tunnel.connect(job.settings.file()); }
-			else { job.tunnel.disconnect(); }
-		} catch (string error) {
-			job.problem = error;
-			job.hasProblem = true;
-		}
+}
+
+class VpnTunnelCompletion implements IBackgroundCompletion {
+	private VpnWindow window;
+	private VpnTunnelWork work;
+
+	public VpnTunnelCompletion(VpnWindow window, VpnTunnelWork work) {
+		self.window = window;
+		self.work = work;
 	}
-	job.file = job.settings.file();
-	job.state = job.tunnel.state();
-	return BACKGROUND_JOB_COMPLETED;
+
+	public @ui void onComplete() { self.window.finishTunnelWork(self.work); }
+
+	public @ui void onError(string error) {
+		self.work.problem = error;
+		self.work.hasProblem = true;
+		self.window.finishTunnelWork(self.work);
+	}
 }
 
-class Switch implements IButtonAction {
+class VpnClipboardWork implements IBackgroundWork {
+	public string text;
+	public bool copied = false;
+
+	public VpnClipboardWork(string text) { self.text = text; }
+
+	public void run() { self.copied = Clipboard.copy(self.text); }
+}
+
+class VpnClipboardCompletion implements IBackgroundCompletion {
 	private VpnWindow window;
+	private VpnClipboardWork work;
+	private bool forErrorBanner;
 
-	public Switch(VpnWindow window) { self.window = window; }
+	public VpnClipboardCompletion(VpnWindow window, VpnClipboardWork work, bool forErrorBanner) {
+		self.window = window;
+		self.work = work;
+		self.forErrorBanner = forErrorBanner;
+	}
 
-	public void invoke() { self.window.toggle(); }
+	public @ui void onComplete() { self.window.finishClipboardCopy(self.work.copied, self.forErrorBanner); }
+
+	public @ui void onError(string error) { self.window.finishClipboardCopy(false, self.forErrorBanner); }
 }
 
-class Choose implements IButtonAction {
+class VpnPrimaryButtonAction implements IButtonAction {
 	private VpnWindow window;
+	public VpnPrimaryButtonAction(VpnWindow window) { self.window = window; }
 
-	public Choose(VpnWindow window) { self.window = window; }
-
-	public void invoke() { self.window.choose(); }
+	public @ui void invoke() { self.window.invokePrimaryAction(); }
 }
 
-// One window: how the tunnel stands, a button that turns it on or off, and a button that picks the file.
-class VpnWindow implements IApplicationWork {
+class VpnChangeButtonAction implements IButtonAction {
+	private VpnWindow window;
+	public VpnChangeButtonAction(VpnWindow window) { self.window = window; }
+
+	public @ui void invoke() { self.window.choose(); }
+}
+
+class VpnCopyErrorAction implements IButtonAction {
+	private VpnWindow window;
+	public VpnCopyErrorAction(VpnWindow window) { self.window = window; }
+
+	public @ui void invoke() { self.window.copyError(); }
+}
+
+class VpnDismissErrorAction implements IButtonAction {
+	private VpnWindow window;
+	public VpnDismissErrorAction(VpnWindow window) { self.window = window; }
+
+	public @ui void invoke() { self.window.dismissError(); }
+}
+
+// Submits wake-driven background work on a dedicated UI turn because
+// GUIBackgroundDispatcher.require lazily opens BackgroundJobExecutor, whose
+// rollback path references @blocking(thread_wait) BackgroundJobExecutor.close.
+class VpnSubmitBackgroundWork implements IApplicationWork {
+	private VpnWindow window;
+	private IBackgroundWork work;
+	private IBackgroundCompletion completion;
+	private int slotKind;
+
+	public VpnSubmitBackgroundWork(VpnWindow window, IBackgroundWork work, IBackgroundCompletion completion, int slotKind) {
+		self.window = window;
+		self.work = work;
+		self.completion = completion;
+		self.slotKind = slotKind;
+	}
+
+	public @ui(blocking) void run() { self.window.submitBackgroundNow(self.work, self.completion, self.slotKind); }
+}
+
+// Opens GUI.chooseFile on a dedicated UI turn outside menu/button callbacks.
+class VpnOpenChooserWork implements IApplicationWork {
+	private VpnWindow window;
+	public VpnOpenChooserWork(VpnWindow window) { self.window = window; }
+
+	public @ui(blocking) void run() { self.window.runNativeFileChooser(); }
+}
+
+class VpnIdleRefreshWork implements IApplicationWork {
+	private VpnWindow window;
+	public VpnIdleRefreshWork(VpnWindow window) { self.window = window; }
+
+	public @ui void run() { self.window.onIdleRefreshTick(); }
+}
+
+class VpnUptimeTickWork implements IApplicationWork {
+	private VpnWindow window;
+	public VpnUptimeTickWork(VpnWindow window) { self.window = window; }
+
+	public @ui void run() { self.window.onUptimeTick(); }
+}
+
+class VpnCopyResetWork implements IApplicationWork {
+	private VpnWindow window;
+	private long long token;
+
+	public VpnCopyResetWork(VpnWindow window, long long token) {
+		self.window = window;
+		self.token = token;
+	}
+
+	public @ui void run() { self.window.resetCopyConfirmation(self.token); }
+}
+
+class VpnWindowStateObserver implements IWindowStateHandler {
+	private VpnWindow window;
+	public VpnWindowStateObserver(VpnWindow window) { self.window = window; }
+
+	public @ui void stateChanged(WindowState state) { self.window.onWindowStateChanged(state); }
+}
+
+class VpnProfileCardPointerHandler implements IViewPointerHandler {
+	private VpnWindow window;
+	public VpnProfileCardPointerHandler(VpnWindow window) { self.window = window; }
+
+	public @ui bool pointer(AppPointerEvent event) { return self.window.onProfileCardPointer(event); }
+}
+
+class VpnPrimaryPointerHandler implements IViewPointerHandler {
+	private VpnWindow window;
+	public VpnPrimaryPointerHandler(VpnWindow window) { self.window = window; }
+
+	public @ui bool pointer(AppPointerEvent event) { return self.window.onPrimaryButtonPointer(event); }
+}
+
+// Focused dark-studio WireGuard utility window with status hero, profile card,
+// non-destructive error banner, unified action footer, native menu bar, and tray sync.
+class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private Settings settings;
-	private Tunnel tunnel;
+	private ITunnel tunnel;
+	private CallbackScope actions;
 	private IWindow window;
-	private ILabel headline;
-	private ILabel detail;
-	private IButton toggler;
-	private BackgroundJobExecutor? worker = null;
-	private ICallbackRegistration? timer = null;
+	private IPanel root;
+	private IPanel heroCard;
+	private IImageView shieldView;
+	private IPanel statusDot;
+	private ILabel statusTitle;
+	private IProgressIndicator statusSpinner;
+	private ILabel statusSubtitle;
+	private IPanel profileCard;
+	private ILabel profileNameLabel;
+	private IButton changeButton;
+	private IPanel profileDivider;
+	private ILabel endpointKeyLabel;
+	private ILabel endpointValueLabel;
+	private ILabel addressKeyLabel;
+	private ILabel addressValueLabel;
+	private ILabel routingKeyLabel;
+	private ILabel routingValueLabel;
+	private ILabel emptyTitleLabel;
+	private ILabel emptyBodyLabel;
+	private IPanel errorBanner;
+	private ILabel errorHeadlineLabel;
+	private ILabel errorCauseLabel;
+	private IButton copyErrorButton;
+	private IButton dismissErrorButton;
+	private IPanel primaryButtonSurface;
+	private ILabel primaryButtonLabel;
+	private IButton primaryButton;
+	private bool primaryHovered = false;
+	private bool primaryPressed = false;
+	private ShieldIcons icons;
+	private ICallbackRegistration? menuBarReg = null;
+	private ICallbackRegistration? contextMenuReg = null;
+	private ICallbackRegistration? idleTimer = null;
+	private ICallbackRegistration? uptimeTimer = null;
+	private ICallbackRegistration? copyResetTimer = null;
+	private BackgroundDispatchHandle? activeActionHandle = null;
+	private BackgroundDispatchHandle? activeRefreshHandle = null;
 	private string file = "";
-	private TunnelState state = TUNNEL_DOWN;
-	private string problem = "";
+	private WireGuardProfile profile = WireGuardProfile.empty();
+	private TunnelState tunnelState = TUNNEL_DOWN;
+	private VpnActionKind actionInFlight = VPN_ACTION_NONE;
 	private bool refreshInFlight = false;
-	private bool toggleInFlight = false;
-	private bool chooserInFlight = false;
-	private int ticks = 0;
+	private bool chooserOpen = false;
+	private bool closed = false;
+	private long long actionGeneration = 0LL;
+	private long long connectedSinceMs = -1LL;
+	private long long copyToken = 0LL;
+	private string rawProblem = "";
+	private NormalizedError? activeError = null;
+	private bool copiedFeedback = false;
+	private double layoutWidth = 400.0;
+	private double layoutHeight = 316.0;
+	private ShieldTone renderedShieldTone = SHIELD_TONE_DISCONNECTED;
+	private bool shieldInitialized = false;
+	private int renderedMenuStateKey = -1;
+	private long long lastRenderTimestampNs = 0LL;
 
-	public VpnWindow(Settings settings, Tunnel tunnel, CallbackScope actions) {
+	public VpnWindow(Settings settings, ITunnel tunnel, CallbackScope actions) {
 		self.settings = settings;
 		self.tunnel = tunnel;
-		BackgroundJobsOpen opened = BackgroundJobExecutor.open(2, 16);
-		if (opened.kind == BACKGROUND_JOBS_OPENED) { self.worker = opened.executor; }
-		self.window = GUI.createWindow("VPN", 480.0, 230.0);
-		var content = GUI.createColumn(14.0);
-		content.setPadding(24.0, 24.0, 24.0, 24.0);
-		self.headline = GUI.createLabel();
-		self.headline.setFont(22.0, true);
-		self.detail = GUI.createLabel();
-		self.detail.setSecondary(true);
-		self.detail.setWrapping(true);
-		var buttons = GUI.createRow(10.0);
-		self.toggler = GUI.createButton("Connect");
-		var choose = GUI.createButton("Choose file…");
-		self.window.attachRoot(content);
-		content.attach(self.headline);
-		content.attach(self.detail);
-		content.attach(buttons);
-		buttons.attach(self.toggler);
-		buttons.attach(choose);
-		self.toggler.onAction(Switch(self), actions);
-		choose.onAction(Choose(self), actions);
+		self.actions = actions;
+		self.icons = ShieldIcons();
+
+		GUI.setAppName("VPN");
+		self.window = GUI.createWindow("VPN", 400.0, 316.0);
+		self.window.setMinimumContentSize(360.0, 296.0);
+
+		self.root = GUI.createPanel(RGBA(24, 26, 30, 255), 0.0);
+		self.root.setDarkAppearance(true);
+
+		// Status hero surface
+		self.heroCard = GUI.createPanel(RGBA(32, 35, 41, 255), 10.0);
+		self.heroCard.setBorder(RGBA(46, 50, 59, 255), 1.0);
+		self.shieldView = GUI.createImageView();
+		self.shieldView.setAccessibilityLabel("VPN status shield");
+		self.statusDot = GUI.createPanel(RGBA(142, 149, 162, 255), 4.0);
+		self.statusTitle = GUI.createLabel("Not connected");
+		self.statusTitle.setFont(18.0, true);
+		self.statusTitle.setTextColor(RGBA(242, 244, 248, 255));
+		self.statusSpinner = GUI.createProgressIndicator();
+		self.statusSpinner.setVisible(false);
+		self.statusSubtitle = GUI.createLabel("Select a WireGuard file to begin");
+		self.statusSubtitle.setFont(12.5, false);
+		self.statusSubtitle.setMonospacedDigits(true);
+		self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+
+		self.heroCard.attach(self.shieldView);
+		self.heroCard.attach(self.statusDot);
+		self.heroCard.attach(self.statusTitle);
+		self.heroCard.attach(self.statusSpinner);
+		self.heroCard.attach(self.statusSubtitle);
+
+		// WireGuard profile card
+		self.profileCard = GUI.createPanel(RGBA(32, 35, 41, 255), 10.0);
+		self.profileCard.setBorder(RGBA(46, 50, 59, 255), 1.0);
+		self.profileNameLabel = GUI.createLabel("");
+		self.profileNameLabel.setFont(14.0, true);
+		self.profileNameLabel.setTextColor(RGBA(242, 244, 248, 255));
+		self.profileNameLabel.setWrapping(false);
+
+		self.changeButton = GUI.createButton("Change…");
+		self.changeButton.setRole(BUTTON_ROLE_SUBTLE);
+		self.changeButton.setFont(12.0);
+		self.changeButton.setCentered(true);
+		self.changeButton.setSystemSymbol("folder");
+		self.changeButton.setCursor(VIEW_CURSOR_POINTER);
+		self.changeButton.setToolTip("Choose a different WireGuard configuration file (Cmd+O)");
+		self.changeButton.setAccessibilityLabel("Change WireGuard configuration");
+
+		self.profileDivider = GUI.createPanel(RGBA(46, 50, 59, 255), 0.0);
+
+		self.endpointKeyLabel = self.makeKeyLabel("Endpoint");
+		self.endpointValueLabel = self.makeValueLabel(true);
+		self.addressKeyLabel = self.makeKeyLabel("Tunnel IP");
+		self.addressValueLabel = self.makeValueLabel(true);
+		self.routingKeyLabel = self.makeKeyLabel("Routing");
+		self.routingValueLabel = self.makeValueLabel(false);
+
+		self.emptyTitleLabel = GUI.createLabel("No WireGuard profile");
+		self.emptyTitleLabel.setFont(14.0, true);
+		self.emptyTitleLabel.setTextColor(RGBA(242, 244, 248, 255));
+		self.emptyBodyLabel = GUI.createLabel("Import a .conf file from your VPN provider or server.");
+		self.emptyBodyLabel.setFont(12.5, false);
+		self.emptyBodyLabel.setTextColor(RGBA(155, 163, 178, 255));
+		self.emptyBodyLabel.setWrapping(true);
+
+		self.profileCard.attach(self.profileNameLabel);
+		self.profileCard.attach(self.changeButton);
+		self.profileCard.attach(self.profileDivider);
+		self.profileCard.attach(self.endpointKeyLabel);
+		self.profileCard.attach(self.endpointValueLabel);
+		self.profileCard.attach(self.addressKeyLabel);
+		self.profileCard.attach(self.addressValueLabel);
+		self.profileCard.attach(self.routingKeyLabel);
+		self.profileCard.attach(self.routingValueLabel);
+		self.profileCard.attach(self.emptyTitleLabel);
+		self.profileCard.attach(self.emptyBodyLabel);
+
+		// Non-destructive error banner
+		self.errorBanner = GUI.createPanel(RGBA(255, 69, 58, 30), 8.0);
+		self.errorBanner.setBorder(RGBA(255, 69, 58, 128), 1.0);
+		self.errorBanner.setVisible(false);
+
+		self.errorHeadlineLabel = GUI.createLabel("Connection failed");
+		self.errorHeadlineLabel.setFont(12.0, true);
+		self.errorHeadlineLabel.setTextColor(RGBA(255, 105, 97, 255));
+		self.errorCauseLabel = GUI.createLabel("");
+		self.errorCauseLabel.setFont(11.5, false);
+		self.errorCauseLabel.setTextColor(RGBA(255, 163, 158, 255));
+		self.errorCauseLabel.setWrapping(true);
+
+		self.copyErrorButton = GUI.createButton("Copy");
+		self.copyErrorButton.setRole(BUTTON_ROLE_SUBTLE);
+		self.copyErrorButton.setFont(11.5);
+		self.copyErrorButton.setCentered(true);
+		self.copyErrorButton.setCursor(VIEW_CURSOR_POINTER);
+		self.copyErrorButton.setToolTip("Copy error details to clipboard");
+		self.copyErrorButton.setAccessibilityLabel("Copy error details");
+
+		self.dismissErrorButton = GUI.createButton("");
+		self.dismissErrorButton.setRole(BUTTON_ROLE_SUBTLE);
+		self.dismissErrorButton.setFont(11.5);
+		self.dismissErrorButton.setSystemSymbol("xmark");
+		self.dismissErrorButton.setCursor(VIEW_CURSOR_POINTER);
+		self.dismissErrorButton.setToolTip("Dismiss error (Esc)");
+		self.dismissErrorButton.setAccessibilityLabel("Dismiss error");
+
+		self.errorBanner.attach(self.errorHeadlineLabel);
+		self.errorBanner.attach(self.errorCauseLabel);
+		self.errorBanner.attach(self.copyErrorButton);
+		self.errorBanner.attach(self.dismissErrorButton);
+
+		// Unified primary footer button (semantic IPanel backing + transparent native IButton)
+		self.primaryButtonSurface = GUI.createPanel(RGBA(10, 132, 255, 255), 8.0);
+		self.primaryButtonSurface.setBorder(RGBA(74, 168, 255, 110), 1.0);
+		self.primaryButtonLabel = GUI.createLabel("Choose WireGuard File…");
+		self.primaryButtonLabel.setFont(13.5, true);
+		self.primaryButtonLabel.setAlignment(TEXT_ALIGN_CENTER);
+		self.primaryButtonLabel.setTextColor(RGBA(255, 255, 255, 255));
+		self.primaryButton = GUI.createButton("Choose WireGuard File…");
+		self.primaryButton.setRole(BUTTON_ROLE_PRIMARY);
+		self.primaryButton.setFont(13.5);
+		self.primaryButton.setCentered(true);
+		self.primaryButton.setBordered(false);
+		self.primaryButton.setTransparent(true);
+		self.primaryButton.setCursor(VIEW_CURSOR_POINTER);
+		self.primaryButton.setToolTip("Select a WireGuard .conf file to configure the tunnel (Cmd+O)");
+		self.primaryButtonSurface.attach(self.primaryButtonLabel);
+		self.primaryButtonSurface.attach(self.primaryButton);
+
+		self.root.attach(self.heroCard);
+		self.root.attach(self.profileCard);
+		self.root.attach(self.errorBanner);
+		self.root.attach(self.primaryButtonSurface);
+
+		self.window.attachRoot(self.root);
+
+		self.primaryButton.onAction(VpnPrimaryButtonAction(self), self.actions);
+		self.primaryButton.onPointer(VpnPrimaryPointerHandler(self), self.actions);
+		self.changeButton.onAction(VpnChangeButtonAction(self), self.actions);
+		self.copyErrorButton.onAction(VpnCopyErrorAction(self), self.actions);
+		self.dismissErrorButton.onAction(VpnDismissErrorAction(self), self.actions);
+		self.profileCard.onPointer(VpnProfileCardPointerHandler(self), self.actions);
+		self.window.onKey(self, self.actions);
+		self.window.onStateChanged(VpnWindowStateObserver(self), self.actions);
+
+		self.syncMenuBar(true);
+		self.layout(self.window.contentWidth(), self.window.contentHeight());
+	}
+
+	private ILabel makeKeyLabel(string text) {
+		var label = GUI.createLabel(text);
+		label.setFont(12.0, false);
+		label.setTextColor(RGBA(130, 138, 152, 255));
+		return label;
+	}
+
+	private ILabel makeValueLabel(bool tabular) {
+		var label = GUI.createLabel("Not specified");
+		label.setFont(12.0, false);
+		if (tabular) { label.setMonospacedDigits(true); }
+		label.setAlignment(TEXT_ALIGN_TRAILING);
+		label.setTextColor(RGBA(220, 224, 234, 255));
+		label.setWrapping(false);
+		return label;
+	}
+
+	public IWindow nativeWindow() { return self.window; }
+
+	public long long lastRenderNs() { return self.lastRenderTimestampNs; }
+
+	public VpnUiPhase phase() {
+		if (self.actionInFlight == VPN_ACTION_DISCONNECT) { return VPN_UI_DISCONNECTING; }
+		if (self.actionInFlight == VPN_ACTION_CONNECT || self.tunnelState == TUNNEL_STARTING) { return VPN_UI_CONNECTING; }
+		if (self.tunnelState == TUNNEL_UP) { return VPN_UI_CONNECTED; }
+		return self.profile.configured() ? VPN_UI_DISCONNECTED : VPN_UI_FIRST_RUN;
 	}
 
 	public void open() {
 		self.file = self.settings.file();
-		self.state = self.tunnel.state();
+		self.profile = WireGuardProfile.fromFile(self.file);
+		self.tunnelState = self.tunnel.state();
+		if (self.tunnelState == TUNNEL_UP) { self.connectedSinceMs = MonotonicClock.milliseconds(); }
+		else { self.connectedSinceMs = -1LL; }
 		self.render();
 		self.window.show();
-		self.timer = GUI.postAfter(0.25, self);
+		self.scheduleIdleRefresh();
+		self.syncUptimeTimer();
 	}
 
 	public void close() {
-		BackgroundJobExecutor? worker = self.worker;
-		self.worker = null;
-		if (worker != null) { worker.close(BACKGROUND_JOBS_CANCEL_PENDING); }
+		if (self.closed) { return; }
+		self.closed = true;
+		var idle = self.idleTimer;
+		self.idleTimer = null;
+		if (idle != null) { idle.cancel(); }
+		var uptime = self.uptimeTimer;
+		self.uptimeTimer = null;
+		if (uptime != null) { uptime.cancel(); }
+		var copyTimer = self.copyResetTimer;
+		self.copyResetTimer = null;
+		if (copyTimer != null) { copyTimer.cancel(); }
+		var actionHandle = self.activeActionHandle;
+		self.activeActionHandle = null;
+		if (actionHandle != null) { actionHandle.cancel(); }
+		var refreshHandle = self.activeRefreshHandle;
+		self.activeRefreshHandle = null;
+		if (refreshHandle != null) { refreshHandle.cancel(); }
+		var ctxReg = self.contextMenuReg;
+		self.contextMenuReg = null;
+		if (ctxReg != null) { ctxReg.cancel(); }
+		var menuReg = self.menuBarReg;
+		self.menuBarReg = null;
+		if (menuReg != null) { menuReg.cancel(); }
 	}
 
-	public void run() {
-		if (!self.window.isOpen()) { GUI.requestQuit(); return; }  // closed from the desktop
-		self.drainWorker();
-		self.ticks++;
-		if (self.ticks >= 4 && !self.refreshInFlight && !self.toggleInFlight) {
-			self.ticks = 0;
-			self.enqueue(VPN_JOB_REFRESH);
-		}
-		self.timer = GUI.postAfter(0.25, self);
+	public @ui void invokePrimaryAction() {
+		VpnUiPhase current = self.phase();
+		if (current == VPN_UI_FIRST_RUN) { self.choose(); }
+		else if (current == VPN_UI_DISCONNECTED) { self.connect(); }
+		else if (current == VPN_UI_CONNECTING) { self.disconnect(); }
+		else if (current == VPN_UI_CONNECTED) { self.disconnect(); }
 	}
 
-	public void toggle() {
-		if (self.toggleInFlight) { return; }
-		self.problem = "";
-		self.toggleInFlight = true;
+	public @ui void toggle() { self.invokePrimaryAction(); }
+
+	public @ui void connect() {
+		if (self.closed || !self.profile.configured()) { return; }
+		if (self.actionInFlight != VPN_ACTION_NONE) { return; }
+		self.clearErrorState();
+		self.actionInFlight = VPN_ACTION_CONNECT;
+		self.actionGeneration++;
 		self.render();
-		self.enqueue(VPN_JOB_TOGGLE);
+		self.dispatchTunnelWork(VPN_WORK_CONNECT, self.file);
 	}
 
-	// The chooser is this program again, so the window keeps drawing while it is open.
-	public void choose() {
-		if (self.chooserInFlight) { return; }
-		self.problem = "";
-		self.chooserInFlight = true;
-		self.enqueue(VPN_JOB_CHOOSE);
+	public @ui void disconnect() {
+		if (self.closed || self.actionInFlight == VPN_ACTION_DISCONNECT) { return; }
+		var prior = self.activeActionHandle;
+		self.activeActionHandle = null;
+		if (prior != null) { prior.cancel(); }
+		self.clearErrorState();
+		self.actionInFlight = VPN_ACTION_DISCONNECT;
+		self.actionGeneration++;
+		self.render();
+		self.dispatchTunnelWork(VPN_WORK_DISCONNECT, "");
 	}
 
-	private void enqueue(VpnJobKind kind) {
-		BackgroundJobExecutor? worker = self.worker;
-		if (worker == null) { return; }
-		if (kind == VPN_JOB_REFRESH) { self.refreshInFlight = true; }
-		BackgroundJobSubmit submitted = worker.submit(BackgroundJobGeneration(1ULL), VpnJobWork(kind, self.settings, self.tunnel), runVpnJob);
-		if (submitted.kind != BACKGROUND_JOB_SUBMITTED) {
-			if (kind == VPN_JOB_REFRESH) { self.refreshInFlight = false; }
-			else if (kind == VPN_JOB_TOGGLE) { self.toggleInFlight = false; }
-			else if (kind == VPN_JOB_CHOOSE) { self.chooserInFlight = false; }
+	public @ui void refresh() {
+		if (self.closed || self.refreshInFlight || self.actionInFlight != VPN_ACTION_NONE) { return; }
+		self.refreshInFlight = true;
+		var work = VpnTunnelWork(VPN_WORK_REFRESH, self.actionGeneration, self.settings, self.tunnel);
+		GUI.post(VpnSubmitBackgroundWork(self, work, VpnTunnelCompletion(self, work), 2));
+	}
+
+	public @ui void choose() {
+		if (self.closed || self.chooserOpen) { return; }
+		VpnUiPhase current = self.phase();
+		if (current == VPN_UI_CONNECTING || current == VPN_UI_DISCONNECTING || current == VPN_UI_CONNECTED) { return; }
+		self.chooserOpen = true;
+		GUI.post(VpnOpenChooserWork(self));
+	}
+
+	public @ui(blocking) void runNativeFileChooser() {
+		if (self.closed) { self.chooserOpen = false; return; }
+		string initialDir = "";
+		if (!self.file.isEmpty()) {
+			string parent = PathTools.dirname(self.file);
+			if (FileSystem.isDir(parent)) { initialDir = parent; }
+		}
+		Vector<string>? chosen = null;
+		string pickerError = "";
+		try {
+			Vector<FilePickerFilter> filters = [FilePickerFilter("WireGuard Configuration", ["conf"])];
+			chosen = GUI.chooseFile(FilePickerRequest.openFile("Choose WireGuard Configuration", initialDir, filters));
+		} catch (string error) {
+			pickerError = error;
+		}
+		self.chooserOpen = false;
+		if (self.closed) { return; }
+		if (!pickerError.isEmpty()) {
+			self.setErrorState(pickerError);
+			self.render();
+			return;
+		}
+		if (chosen != null && chosen.length > 0 && !chosen.get(0).isEmpty()) {
+			self.clearErrorState();
+			self.actionGeneration++;
+			self.dispatchTunnelWork(VPN_WORK_CHOOSE_SAVE, chosen.get(0));
 		}
 	}
 
-	private void drainWorker() {
-		BackgroundJobExecutor? worker = self.worker;
-		if (worker == null) { return; }
-		bool updated = false;
-		while (true) {
-			BackgroundJobPoll polled = worker.poll();
-			if (polled.kind != BACKGROUND_JOB_POLL_READY || polled.completion == null) { break; }
-			VpnJobWork job = (VpnJobWork)polled.completion.work();
-			if (job.kind == VPN_JOB_REFRESH) { self.refreshInFlight = false; }
-			else if (job.kind == VPN_JOB_TOGGLE) {
-				self.toggleInFlight = false;
-				self.problem = job.hasProblem ? job.problem : "";
-			}
-			else if (job.kind == VPN_JOB_CHOOSE) {
-				self.chooserInFlight = false;
-				self.problem = job.hasProblem ? job.problem : "";
-			}
-			self.file = job.file;
-			self.state = job.state;
-			updated = true;
-		}
-		if (updated) { self.render(); }
+	public @ui void dismissError() {
+		if (self.activeError == null) { return; }
+		self.clearErrorState();
+		self.render();
 	}
 
-	private void render() {
-		if (self.toggleInFlight) {
-			self.headline.setText(self.state == TUNNEL_DOWN ? "Connecting…" : "Disconnecting…");
-			self.toggler.setEnabled(false);
-		} else if (self.state == TUNNEL_UP) {
-			self.headline.setText("Connected");
-			self.toggler.setTitle("Disconnect");
-			self.toggler.setEnabled(true);
-		} else if (self.state == TUNNEL_STARTING) {
-			self.headline.setText("Connecting…");
-			self.toggler.setTitle("Disconnect");
-			self.toggler.setEnabled(true);
+	public @ui void copyError() {
+		var current = self.activeError;
+		if (current == null) { return; }
+		self.dispatchClipboard(current.fullText, true);
+	}
+
+	public @ui void copyEndpoint() {
+		if (!self.profile.hasEndpoint) { return; }
+		self.dispatchClipboard(self.profile.endpoint, false);
+	}
+
+	public @ui void copyConfigPath() {
+		if (!self.profile.configured()) { return; }
+		self.dispatchClipboard(self.profile.path, false);
+	}
+
+	private @ui void dispatchClipboard(string text, bool forErrorBanner) {
+		if (self.closed || text.isEmpty()) { return; }
+		var work = VpnClipboardWork(text);
+		GUI.post(VpnSubmitBackgroundWork(self, work, VpnClipboardCompletion(self, work, forErrorBanner), 0));
+	}
+
+	public @ui void finishClipboardCopy(bool copied, bool forErrorBanner) {
+		if (self.closed || !copied || !forErrorBanner || self.activeError == null) { return; }
+		self.copiedFeedback = true;
+		self.copyToken++;
+		self.copyErrorButton.setTitle("Copied");
+		self.layout(self.layoutWidth, self.layoutHeight);
+		var prior = self.copyResetTimer;
+		self.copyResetTimer = null;
+		if (prior != null) { prior.cancel(); }
+		self.copyResetTimer = GUI.postAfter(1.8, VpnCopyResetWork(self, self.copyToken));
+	}
+
+	public @ui void resetCopyConfirmation(long long token) {
+		if (self.closed || token != self.copyToken) { return; }
+		self.copyResetTimer = null;
+		self.copiedFeedback = false;
+		self.copyErrorButton.setTitle("Copy");
+		if (self.activeError != null) { self.layout(self.layoutWidth, self.layoutHeight); }
+	}
+
+	private @ui void dispatchTunnelWork(VpnWorkKind kind, string requestedFile) {
+		var work = VpnTunnelWork(kind, self.actionGeneration, self.settings, self.tunnel, requestedFile);
+		GUI.post(VpnSubmitBackgroundWork(self, work, VpnTunnelCompletion(self, work), 1));
+	}
+
+	public @ui(blocking) void submitBackgroundNow(IBackgroundWork work, IBackgroundCompletion completion, int slotKind) {
+		if (self.closed) { return; }
+		var handle = GUI.dispatchBackground(work, completion, self.actions);
+		if (slotKind == 1) { self.activeActionHandle = handle; }
+		else if (slotKind == 2) { self.activeRefreshHandle = handle; }
+	}
+
+	public @ui void finishTunnelWork(VpnTunnelWork work) {
+		if (self.closed) { return; }
+		if (work.kind == VPN_WORK_REFRESH) {
+			self.refreshInFlight = false;
+			self.activeRefreshHandle = null;
+			if (work.generation != self.actionGeneration || self.actionInFlight != VPN_ACTION_NONE) { return; }
 		} else {
-			self.headline.setText("Not connected");
-			self.toggler.setTitle("Connect");
-			self.toggler.setEnabled(!self.file.isEmpty());
+			if (work.generation != self.actionGeneration) { return; }
+			self.activeActionHandle = null;
+			if (work.kind == VPN_WORK_CONNECT || work.kind == VPN_WORK_DISCONNECT) {
+				self.actionInFlight = VPN_ACTION_NONE;
+			}
+			if (work.hasProblem) { self.setErrorState(work.problem); }
+			else { self.clearErrorState(); }
 		}
-		if (!self.problem.isEmpty()) { self.detail.setText(self.problem); }
-		else if (self.file.isEmpty()) { self.detail.setText("Choose your WireGuard file to begin."); }
-		else { self.detail.setText(self.file); }
+		TunnelState previous = self.tunnelState;
+		self.file = work.file;
+		self.profile = work.profile;
+		self.tunnelState = work.state;
+		if (self.tunnelState == TUNNEL_UP) {
+			if (previous != TUNNEL_UP || self.connectedSinceMs < 0LL) {
+				self.connectedSinceMs = MonotonicClock.milliseconds();
+			}
+		} else {
+			self.connectedSinceMs = -1LL;
+		}
+		self.render();
+		self.syncUptimeTimer();
+	}
+
+	private @ui void clearErrorState() {
+		self.rawProblem = "";
+		self.activeError = null;
+		self.copiedFeedback = false;
+		self.copyErrorButton.setTitle("Copy");
+		var prior = self.copyResetTimer;
+		self.copyResetTimer = null;
+		if (prior != null) { prior.cancel(); }
+	}
+
+	private @ui void setErrorState(string message) {
+		self.rawProblem = message;
+		self.activeError = WireGuardProfile.normalizeError(message);
+		self.copiedFeedback = false;
+		self.copyErrorButton.setTitle("Copy");
+	}
+
+	private @ui void scheduleIdleRefresh() {
+		if (self.closed) { return; }
+		var prior = self.idleTimer;
+		self.idleTimer = null;
+		if (prior != null) { prior.cancel(); }
+		self.idleTimer = GUI.postAfter(2.0, VpnIdleRefreshWork(self));
+	}
+
+	public @ui void onIdleRefreshTick() {
+		self.idleTimer = null;
+		if (self.closed || !self.window.isOpen()) { GUI.requestQuit(); return; }
+		if (!self.refreshInFlight && self.actionInFlight == VPN_ACTION_NONE && !self.chooserOpen) {
+			self.refresh();
+		}
+		self.scheduleIdleRefresh();
+	}
+
+	private @ui void syncUptimeTimer() {
+		if (self.closed) { return; }
+		bool needTick = self.phase() == VPN_UI_CONNECTED;
+		if (!needTick) {
+			var prior = self.uptimeTimer;
+			self.uptimeTimer = null;
+			if (prior != null) { prior.cancel(); }
+			return;
+		}
+		if (self.uptimeTimer == null) {
+			self.uptimeTimer = GUI.postAfter(1.0, VpnUptimeTickWork(self));
+		}
+	}
+
+	public @ui void onUptimeTick() {
+		self.uptimeTimer = null;
+		if (self.closed || !self.window.isOpen()) { return; }
+		if (self.phase() != VPN_UI_CONNECTED) { return; }
+		self.updateSubtitleText();
+		self.uptimeTimer = GUI.postAfter(1.0, VpnUptimeTickWork(self));
+	}
+
+	public @ui void onWindowStateChanged(WindowState state) {
+		if (self.closed || !self.window.isOpen()) { return; }
+		if (state.width <= 0.0 || state.height <= 0.0) { return; }
+		if (state.width != self.layoutWidth || state.height != self.layoutHeight) {
+			self.layout(state.width, state.height);
+		}
+	}
+
+	public @ui bool onPrimaryButtonPointer(AppPointerEvent event) {
+		if (self.closed) { return false; }
+		if (event.action == APP_POINTER_ENTERED) { self.primaryHovered = true; self.stylePrimarySurface(); }
+		else if (event.action == APP_POINTER_EXITED) { self.primaryHovered = false; self.primaryPressed = false; self.stylePrimarySurface(); }
+		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.primaryPressed = true; self.stylePrimarySurface(); }
+		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.primaryPressed = false; self.stylePrimarySurface(); }
+		return false;
+	}
+
+	private @ui void stylePrimarySurface() {
+		VpnUiPhase current = self.phase();
+		if (current == VPN_UI_CONNECTED) {
+			RGBA fill = self.primaryPressed ? RGBA(186, 44, 34, 255) : (self.primaryHovered ? RGBA(235, 75, 68, 255) : RGBA(217, 56, 41, 255));
+			self.primaryButtonSurface.setFill(fill);
+			self.primaryButtonSurface.setBorder(RGBA(255, 118, 108, 115), 1.0);
+			self.primaryButtonLabel.setTextColor(RGBA(255, 255, 255, 255));
+		} else if (current == VPN_UI_CONNECTING) {
+			RGBA fill = self.primaryPressed ? RGBA(38, 42, 50, 255) : (self.primaryHovered ? RGBA(60, 66, 78, 255) : RGBA(48, 53, 63, 255));
+			self.primaryButtonSurface.setFill(fill);
+			self.primaryButtonSurface.setBorder(RGBA(82, 90, 105, 255), 1.0);
+			self.primaryButtonLabel.setTextColor(RGBA(242, 244, 248, 255));
+		} else if (current == VPN_UI_DISCONNECTING) {
+			self.primaryButtonSurface.setFill(RGBA(38, 42, 50, 255));
+			self.primaryButtonSurface.setBorder(RGBA(56, 61, 72, 255), 1.0);
+			self.primaryButtonLabel.setTextColor(RGBA(130, 138, 152, 255));
+		} else {
+			RGBA fill = self.primaryPressed ? RGBA(0, 108, 224, 255) : (self.primaryHovered ? RGBA(34, 146, 255, 255) : RGBA(10, 132, 255, 255));
+			self.primaryButtonSurface.setFill(fill);
+			self.primaryButtonSurface.setBorder(RGBA(90, 176, 255, 115), 1.0);
+			self.primaryButtonLabel.setTextColor(RGBA(255, 255, 255, 255));
+		}
+	}
+
+	public @ui bool onProfileCardPointer(AppPointerEvent event) {
+		if (self.closed || event.action != APP_POINTER_PRESSED) { return false; }
+		bool contextClick = event.button == APP_POINTER_BUTTON_SECONDARY || (Platform.isApple() && event.button == APP_POINTER_BUTTON_PRIMARY && event.modifiers.control);
+		if (!contextClick) { return false; }
+		if (!GUI.hasNativeContextMenus()) { return false; }
+		VpnUiPhase current = self.phase();
+		bool canChange = current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED;
+		var menu = Menu("Profile").add((int)VPN_MENU_FILE_CHOOSE, "Change Configuration…", canChange).addSeparator().add((int)VPN_MENU_TUNNEL_COPY_ENDPOINT, "Copy Endpoint", self.profile.hasEndpoint).add((int)VPN_MENU_TUNNEL_COPY_PATH, "Copy Config Path", self.profile.configured()).addSeparator().add((int)VPN_MENU_TUNNEL_REFRESH, "Refresh Status", true);
+		var prior = self.contextMenuReg;
+		self.contextMenuReg = null;
+		if (prior != null) { prior.cancel(); }
+		self.contextMenuReg = GUI.showContextMenu(self.profileCard, event.logicalX, event.logicalY, menu, self, self.actions);
+		return true;
+	}
+
+	public @ui bool key(AppKeyboardEvent event) {
+		if (self.closed || event.action != APP_KEY_PRESSED) { return false; }
+		bool primary = Platform.isApple() ? event.modifiers.command : event.modifiers.control;
+		bool noMods = !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.command;
+		bool onlyPrimary = primary && !event.modifiers.shift && !event.modifiers.alt && (Platform.isApple() ? !event.modifiers.control : !event.modifiers.command);
+
+		if (event.key == APP_KEY_ESCAPE && noMods) {
+			if (self.activeError != null) {
+				self.dismissError();
+				return true;
+			}
+			VpnUiPhase current = self.phase();
+			if (current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED || current == VPN_UI_CONNECTED) {
+				self.close();
+				self.window.close();
+				GUI.requestQuit();
+				return true;
+			}
+			return false;
+		}
+		if ((event.key == APP_KEY_ENTER && (noMods || onlyPrimary)) || (event.key == APP_KEY_SPACE && noMods)) {
+			self.invokePrimaryAction();
+			return true;
+		}
+		if (event.key == APP_KEY_O && onlyPrimary) {
+			self.choose();
+			return true;
+		}
+		if (event.key == APP_KEY_R && onlyPrimary) {
+			self.refresh();
+			return true;
+		}
+		return false;
+	}
+
+	public @ui void menuItemChosen(int id) {
+		if (self.closed) { return; }
+		if (id == (int)VPN_MENU_FILE_CHOOSE) { self.choose(); }
+		else if (id == (int)VPN_MENU_FILE_CLOSE) {
+			self.close();
+			self.window.close();
+			GUI.requestQuit();
+		} else if (id == (int)VPN_MENU_TUNNEL_PRIMARY) { self.invokePrimaryAction(); }
+		else if (id == (int)VPN_MENU_TUNNEL_REFRESH) { self.refresh(); }
+		else if (id == (int)VPN_MENU_TUNNEL_COPY_ENDPOINT) { self.copyEndpoint(); }
+		else if (id == (int)VPN_MENU_TUNNEL_COPY_PATH) { self.copyConfigPath(); }
+	}
+
+	private @ui void syncMenuBar(bool force = false) {
+		if (self.closed || !GUI.hasSystemMenuBar()) { return; }
+		VpnUiPhase current = self.phase();
+		int stateKey = (int)current * 16 + (self.profile.configured() ? 4 : 0) + (self.profile.hasEndpoint ? 2 : 0);
+		if (!force && stateKey == self.renderedMenuStateKey) { return; }
+		self.renderedMenuStateKey = stateKey;
+
+		bool canChange = current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED;
+		bool canPrimary = current != VPN_UI_DISCONNECTING;
+		string primaryLabel = "Connect";
+		if (current == VPN_UI_FIRST_RUN) { primaryLabel = "Choose WireGuard File…"; }
+		else if (current == VPN_UI_CONNECTING) { primaryLabel = "Cancel Connection"; }
+		else if (current == VPN_UI_CONNECTED) { primaryLabel = "Disconnect"; }
+		else if (current == VPN_UI_DISCONNECTING) { primaryLabel = "Disconnecting…"; }
+
+		var fileMenu = Menu("File").add((int)VPN_MENU_FILE_CHOOSE, "Choose Configuration…", canChange, false, KeyChord.parse("Primary+O")).addSeparator().add((int)VPN_MENU_FILE_CLOSE, "Close Window", true, false, KeyChord.parse("Primary+W"));
+
+		var tunnelMenu = Menu("Tunnel").add((int)VPN_MENU_TUNNEL_PRIMARY, primaryLabel, canPrimary, false, KeyChord.parse("Primary+Enter")).add((int)VPN_MENU_TUNNEL_REFRESH, "Refresh Status", true, false, KeyChord.parse("Primary+R")).addSeparator().add((int)VPN_MENU_TUNNEL_COPY_ENDPOINT, "Copy Endpoint", self.profile.hasEndpoint).add((int)VPN_MENU_TUNNEL_COPY_PATH, "Copy Config Path", self.profile.configured());
+
+		var bar = MenuBar("VPN").add(fileMenu).add(tunnelMenu);
+		var prior = self.menuBarReg;
+		self.menuBarReg = null;
+		if (prior != null) { prior.cancel(); }
+		self.menuBarReg = GUI.setMenuBar(bar, self, self.actions);
+	}
+
+	private @ui void updateSubtitleText() {
+		VpnUiPhase current = self.phase();
+		if (current == VPN_UI_CONNECTED) {
+			long long elapsedSec = 0LL;
+			if (self.connectedSinceMs >= 0LL) {
+				long long delta = MonotonicClock.milliseconds() - self.connectedSinceMs;
+				if (delta > 0LL) { elapsedSec = delta / 1000LL; }
+			}
+			self.statusSubtitle.setText(f"Protected · {WireGuardProfile.formatUptime(elapsedSec)}");
+		} else if (current == VPN_UI_CONNECTING) {
+			self.statusSubtitle.setText("Establishing WireGuard handshake…");
+		} else if (current == VPN_UI_DISCONNECTING) {
+			self.statusSubtitle.setText("Closing WireGuard tunnel…");
+		} else if (current == VPN_UI_DISCONNECTED) {
+			self.statusSubtitle.setText("Ready to connect");
+		} else {
+			self.statusSubtitle.setText("Select a WireGuard file to begin");
+		}
+	}
+
+	private @ui void render() {
+		VpnUiPhase current = self.phase();
+		ShieldTone tone = SHIELD_TONE_DISCONNECTED;
+		RGBA dotColor = RGBA(142, 149, 162, 255);
+		RGBA heroBorder = RGBA(46, 50, 59, 255);
+		bool spinning = false;
+
+		if (current == VPN_UI_CONNECTED) {
+			tone = SHIELD_TONE_CONNECTED;
+			dotColor = RGBA(52, 199, 89, 255);
+			heroBorder = RGBA(52, 199, 89, 76);
+			self.statusTitle.setText("Connected");
+			self.primaryButton.setTitle("Disconnect");
+			self.primaryButtonLabel.setText("Disconnect");
+			self.primaryButton.setRole(BUTTON_ROLE_DESTRUCTIVE);
+			self.primaryButton.setEnabled(true);
+			self.primaryButton.setToolTip("Disconnect the active WireGuard VPN tunnel (Return)");
+		} else if (current == VPN_UI_CONNECTING) {
+			tone = SHIELD_TONE_CONNECTING;
+			dotColor = RGBA(245, 166, 35, 255);
+			heroBorder = RGBA(245, 166, 35, 76);
+			spinning = true;
+			self.statusTitle.setText("Connecting…");
+			self.primaryButton.setTitle("Cancel");
+			self.primaryButtonLabel.setText("Cancel");
+			self.primaryButton.setRole(BUTTON_ROLE_DEFAULT);
+			self.primaryButton.setEnabled(true);
+			self.primaryButton.setToolTip("Cancel the connection attempt (Return)");
+		} else if (current == VPN_UI_DISCONNECTING) {
+			tone = SHIELD_TONE_CONNECTING;
+			dotColor = RGBA(245, 166, 35, 255);
+			heroBorder = RGBA(245, 166, 35, 76);
+			spinning = true;
+			self.statusTitle.setText("Disconnecting…");
+			self.primaryButton.setTitle("Disconnecting…");
+			self.primaryButtonLabel.setText("Disconnecting…");
+			self.primaryButton.setRole(BUTTON_ROLE_DEFAULT);
+			self.primaryButton.setEnabled(false);
+			self.primaryButton.setToolTip("Disconnecting the WireGuard VPN tunnel");
+		} else if (current == VPN_UI_DISCONNECTED) {
+			self.statusTitle.setText("Not connected");
+			self.primaryButton.setTitle("Connect");
+			self.primaryButtonLabel.setText("Connect");
+			self.primaryButton.setRole(BUTTON_ROLE_PRIMARY);
+			self.primaryButton.setEnabled(true);
+			self.primaryButton.setToolTip("Connect the WireGuard VPN tunnel (Return)");
+		} else {
+			self.statusTitle.setText("Not connected");
+			self.primaryButton.setTitle("Choose WireGuard File…");
+			self.primaryButtonLabel.setText("Choose WireGuard File…");
+			self.primaryButton.setRole(BUTTON_ROLE_PRIMARY);
+			self.primaryButton.setEnabled(true);
+			self.primaryButton.setToolTip("Select a WireGuard .conf file to configure the tunnel (Cmd+O)");
+		}
+		self.stylePrimarySurface();
+
+		if (!self.shieldInitialized || self.renderedShieldTone != tone) {
+			self.shieldView.setImage(self.icons.heroFor(tone));
+			self.renderedShieldTone = tone;
+			self.shieldInitialized = true;
+		}
+		self.statusDot.setFill(dotColor);
+		self.heroCard.setBorder(heroBorder, 1.0);
+		self.statusSpinner.setVisible(spinning);
+		self.statusSpinner.setRunning(spinning);
+		self.updateSubtitleText();
+
+		bool configured = self.profile.configured();
+		self.profileNameLabel.setVisible(configured);
+		self.changeButton.setVisible(configured);
+		self.profileDivider.setVisible(configured);
+		self.endpointKeyLabel.setVisible(configured);
+		self.endpointValueLabel.setVisible(configured);
+		self.addressKeyLabel.setVisible(configured);
+		self.addressValueLabel.setVisible(configured);
+		self.routingKeyLabel.setVisible(configured);
+		self.routingValueLabel.setVisible(configured);
+		self.emptyTitleLabel.setVisible(!configured);
+		self.emptyBodyLabel.setVisible(!configured);
+
+		if (configured) {
+			self.profileNameLabel.setText(self.profile.name);
+			self.profileNameLabel.setToolTip(self.profile.path);
+			self.endpointValueLabel.setText(self.profile.endpoint);
+			self.addressValueLabel.setText(self.profile.address);
+			self.routingValueLabel.setText(self.profile.routing);
+			bool canChange = current == VPN_UI_DISCONNECTED;
+			self.changeButton.setEnabled(canChange);
+			self.changeButton.setToolTip(canChange ? "Choose a different WireGuard configuration file (Cmd+O)" : "Disconnect the tunnel before changing configuration");
+		} else {
+			self.profileNameLabel.setToolTip("");
+		}
+
+		var err = self.activeError;
+		bool showError = err != null;
+		self.errorBanner.setVisible(showError);
+		if (err != null) {
+			self.errorHeadlineLabel.setText(err.headline);
+			self.errorCauseLabel.setText(err.cause);
+			self.copyErrorButton.setTitle(self.copiedFeedback ? "Copied" : "Copy");
+		}
+
+		self.syncMenuBar();
+		self.layout(self.layoutWidth, self.layoutHeight);
+		self.lastRenderTimestampNs = MonotonicClock.nanoseconds();
+	}
+
+	private @ui void layout(double width, double height) {
+		double w = width < 320.0 ? 320.0 : width;
+		double h = height < 260.0 ? 260.0 : height;
+		self.layoutWidth = w;
+		self.layoutHeight = h;
+
+		double margin = 16.0;
+		double contentW = w - margin * 2.0;
+		double footerH = 36.0;
+		double footerY = h - margin - footerH;
+		self.primaryButtonSurface.arrange(margin, footerY, contentW, footerH);
+		double btnInnerW = contentW - 2.0;
+		double btnInnerH = footerH - 2.0;
+		self.primaryButtonLabel.arrange(8.0, Math.floor((btnInnerH - 18.0) * 0.5), btnInnerW - 16.0, 18.0);
+		self.primaryButton.arrange(0.0, 0.0, btnInnerW, btnInnerH);
+
+		bool showError = self.activeError != null;
+		double topMargin = showError ? (h >= 310.0 ? 14.0 : 12.0) : margin;
+		double heroH = showError ? (h >= 310.0 ? 58.0 : 54.0) : (h >= 310.0 ? 68.0 : 64.0);
+		double gap1 = showError ? (h >= 310.0 ? 8.0 : 6.0) : (h >= 310.0 ? 12.0 : 10.0);
+		double gapFooter = showError ? (h >= 310.0 ? 10.0 : 8.0) : (h >= 310.0 ? 14.0 : 12.0);
+		double profileY = topMargin + heroH + gap1;
+		double profileH = 0.0;
+		double errorY = 0.0;
+		double errorH = 0.0;
+
+		if (showError) {
+			double gap2 = h >= 310.0 ? 8.0 : 6.0;
+			errorH = h >= 310.0 ? 64.0 : 60.0;
+			errorY = footerY - gapFooter - errorH;
+			profileH = errorY - gap2 - profileY;
+		} else {
+			profileH = footerY - gapFooter - profileY;
+		}
+		if (profileH < 84.0) { profileH = 84.0; }
+
+		// Arrange Hero Card & children
+		self.heroCard.arrange(margin, topMargin, contentW, heroH);
+		double heroInnerW = contentW - 2.0;
+		double heroInnerH = heroH - 2.0;
+		self.shieldView.arrange(15.0, Math.floor((heroInnerH - 36.0) * 0.5), 36.0, 36.0);
+
+		double heroTextX = 63.0;
+		double heroTextW = heroInnerW - heroTextX - 15.0;
+		double heroBlockTop = Math.floor((heroInnerH - 42.0) * 0.5);
+		self.statusDot.arrange(heroTextX, heroBlockTop + 8.0, 8.0, 8.0);
+
+		bool spinning = self.statusSpinner.isVisible();
+		double titleX = heroTextX + 15.0;
+		double maxTitleW = heroTextW - 15.0 - (spinning ? 24.0 : 0.0);
+		if (maxTitleW < 40.0) { maxTitleW = 40.0; }
+		self.statusTitle.arrange(titleX, heroBlockTop, maxTitleW, 22.0);
+		double measuredTitleW = Math.ceil(self.statusTitle.fittingWidth());
+		if (measuredTitleW > maxTitleW) { measuredTitleW = maxTitleW; }
+		self.statusSpinner.arrange(titleX + measuredTitleW + 8.0, heroBlockTop + 4.0, 16.0, 16.0);
+		self.statusSubtitle.arrange(heroTextX, heroBlockTop + 24.0, heroTextW, 18.0);
+
+		// Arrange Profile Card & children
+		self.profileCard.arrange(margin, profileY, contentW, profileH);
+		double profInnerW = contentW - 2.0;
+		double profInnerH = profileH - 2.0;
+		double padX = 15.0;
+		double usableW = profInnerW - padX * 2.0;
+
+		if (self.profile.configured()) {
+			bool compact = profInnerH < 118.0;
+			double padY = compact ? 8.0 : 14.0;
+			double headerH = compact ? 22.0 : 24.0;
+			double dividerGap = compact ? 4.0 : 8.0;
+			double dividerY = padY + headerH + dividerGap;
+			double rowsGap = compact ? 5.0 : 11.0;
+			double rowsStartY = dividerY + 1.0 + rowsGap;
+			double rowH = compact ? 16.0 : 18.0;
+			double remainingH = profInnerH - rowsStartY - padY;
+			double rowPitch = remainingH > rowH * 3.0 ? Math.floor((remainingH - rowH) / 2.0) : (rowH + 2.0);
+			if (rowPitch > 26.0) { rowPitch = 26.0; }
+			if (rowPitch < rowH + 1.0) { rowPitch = rowH + 1.0; }
+
+			double changeW = Math.ceil(self.changeButton.fittingWidth());
+			if (changeW < 76.0) { changeW = 76.0; }
+			if (changeW > 108.0) { changeW = 108.0; }
+			double changeH = compact ? 22.0 : 24.0;
+			self.changeButton.arrange(padX + usableW - changeW + 4.0, padY + Math.floor((headerH - changeH) * 0.5), changeW, changeH);
+
+			double nameW = usableW - changeW - 8.0;
+			if (nameW < 60.0) { nameW = 60.0; }
+			self.profileNameLabel.arrange(padX, padY + Math.floor((headerH - 20.0) * 0.5), nameW, 20.0);
+			self.profileDivider.arrange(padX, dividerY, usableW, 1.0);
+
+			double keyW = 70.0;
+			double valX = padX + keyW + 8.0;
+			double valW = usableW - keyW - 8.0;
+			if (valW < 60.0) { valW = 60.0; }
+
+			self.endpointKeyLabel.arrange(padX, rowsStartY, keyW, rowH);
+			self.endpointValueLabel.arrange(valX, rowsStartY, valW, rowH);
+			self.addressKeyLabel.arrange(padX, rowsStartY + rowPitch, keyW, rowH);
+			self.addressValueLabel.arrange(valX, rowsStartY + rowPitch, valW, rowH);
+			self.routingKeyLabel.arrange(padX, rowsStartY + rowPitch * 2.0, keyW, rowH);
+			self.routingValueLabel.arrange(valX, rowsStartY + rowPitch * 2.0, valW, rowH);
+		} else {
+			double blockTop = Math.floor((profInnerH - 58.0) * 0.5);
+			if (blockTop < 12.0) { blockTop = 12.0; }
+			self.emptyTitleLabel.arrange(padX, blockTop, usableW, 20.0);
+			self.emptyBodyLabel.arrange(padX, blockTop + 26.0, usableW, 36.0);
+		}
+
+		// Arrange Error Banner & children
+		if (showError) {
+			self.errorBanner.arrange(margin, errorY, contentW, errorH);
+			double errInnerW = contentW - 2.0;
+			double errInnerH = errorH - 2.0;
+			double errPadX = 15.0;
+			double errPadY = 6.0;
+			double errUsableW = errInnerW - errPadX * 2.0;
+
+			double dismissW = 22.0;
+			double copyW = Math.ceil(self.copyErrorButton.fittingWidth());
+			if (copyW < 42.0) { copyW = 42.0; }
+			if (copyW > 68.0) { copyW = 68.0; }
+			double btnH = 20.0;
+			double dismissX = errPadX + errUsableW - dismissW + 4.0;
+			double copyX = dismissX - 4.0 - copyW;
+			double headlineW = copyX - errPadX - 6.0;
+			if (headlineW < 60.0) { headlineW = 60.0; }
+
+			self.errorHeadlineLabel.arrange(errPadX, errPadY + 1.0, headlineW, 18.0);
+			self.copyErrorButton.arrange(copyX, errPadY, copyW, btnH);
+			self.dismissErrorButton.arrange(dismissX, errPadY, dismissW, btnH);
+
+			double causeY = errPadY + 21.0;
+			double causeH = errInnerH - causeY - 4.0;
+			if (causeH < 16.0) { causeH = 16.0; }
+			self.errorCauseLabel.arrange(errPadX, causeY, errUsableW, causeH);
+		}
 	}
 }

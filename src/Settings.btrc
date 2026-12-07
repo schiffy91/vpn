@@ -3,30 +3,30 @@ import Library.System.FileSystem.ApplicationDirectories;
 
 // What the app remembers: where the WireGuard file is. The file stays where its owner keeps it.
 class Settings {
-    private string path;
+	private string path;
 
-    public Settings(string directory) { self.path = PathTools.join(directory, "config.json"); }
+	public Settings(string directory) { self.path = PathTools.join(directory, "config.json"); }
 
-    class Settings standard() {
-        var roots = ApplicationDirectories.resolveStandard();
-        if (!roots.ok()) { throw "Cannot find the configuration directory"; }
-        return Settings(PathTools.join(roots.value().configRoot(), "vpn"));
-    }
+	class Settings standard() {
+		var roots = ApplicationDirectories.resolveStandard();
+		if (!roots.ok()) { throw "Cannot find the configuration directory"; }
+		return Settings(PathTools.join(roots.value().configRoot(), "vpn"));
+	}
 
-    public string location() { return self.path; }
+	public string location() { return self.path; }
 
-    public string file() {  // "" while none is chosen, or the configuration cannot be read
-        if (!FileSystem.isFile(self.path)) { return ""; }
-        JSONValue stored = Path.readJSON(self.path);
-        if (stored.isError() || !stored.has("file") || !stored.get("file").isString()) { return ""; }
-        return stored.get("file").asString();
-    }
+	public string file() {  // "" while none is chosen, or the configuration cannot be read
+		if (!FileSystem.isFile(self.path)) { return ""; }
+		JSONValue stored = Path.readJSON(self.path);
+		if (stored.isError() || !stored.has("file") || !stored.get("file").isString()) { return ""; }
+		return stored.get("file").asString();
+	}
 
-    public void choose(string file) {
-        if (file.isEmpty()) { throw "No file was named"; }
-        FileSystem.mkdirp(PathTools.dirname(self.path), 0o700);
-        JSONValue stored = JSONValue.makeObject();
-        stored.set("file", JSONValue.makeString(PathTools.absolute(file)));
-        if (!FileSystem.writeAtomic(self.path, stored.document() + "\n", 0o600)) { throw f"Cannot write {self.path}"; }
-    }
+	public void choose(string file) {
+		if (file.isEmpty()) { throw "No file was named"; }
+		FileSystem.mkdirp(PathTools.dirname(self.path), 0o700);
+		JSONValue stored = JSONValue.makeObject();
+		stored.set("file", JSONValue.makeString(PathTools.absolute(file)));
+		if (!FileSystem.writeAtomic(self.path, stored.document() + "\n", 0o600)) { throw f"Cannot write {self.path}"; }
+	}
 }
