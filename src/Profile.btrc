@@ -24,22 +24,26 @@ class WireGuardProfile {
 	public string endpoint;
 	public string address;
 	public string routing;
+	public string routingToolTip;
 	public bool exists;
 	public bool hasEndpoint;
+	public bool hasAddress;
 
-	public WireGuardProfile(string path, string name, string endpoint, string address, string routing, bool exists, bool hasEndpoint) {
+	public WireGuardProfile(string path, string name, string endpoint, string address, string routing, bool exists, bool hasEndpoint, bool hasAddress = false, string routingToolTip = "") {
 		self.path = path;
 		self.name = name;
 		self.endpoint = endpoint;
 		self.address = address;
 		self.routing = routing;
+		self.routingToolTip = routingToolTip;
 		self.exists = exists;
 		self.hasEndpoint = hasEndpoint;
+		self.hasAddress = hasAddress;
 	}
 
 	public bool configured() { return !self.path.isEmpty(); }
 
-	class WireGuardProfile empty() { return WireGuardProfile("", "", "Not specified", "Not specified", "Not specified", false, false); }
+	class WireGuardProfile empty() { return WireGuardProfile("", "", "Not specified", "Not specified", "Not specified", false, false, false, ""); }
 
 	// Clean profile display name derived from the filename stem (strips directory and .conf).
 	class string displayNameForPath(string path) {
@@ -65,6 +69,28 @@ class WireGuardProfile {
 		if (cidrs.isEmpty()) { return "Not specified"; }
 		if (cidrs.length == 1) { return f"Split tunnel ({cidrs.get(0)})"; }
 		return f"Split tunnel ({cidrs.get(0)}, +{cidrs.length - 1} more)";
+	}
+
+	// Builds a detailed tooltip listing every configured route for split tunnels,
+	// or explicit default route families for full tunnels.
+	class string routingToolTipFor(string allowedIps) {
+		if (allowedIps.trim().isEmpty()) { return ""; }
+		Vector<string> parts = Strings.split(allowedIps, ",");
+		Vector<string> cidrs = [];
+		bool hasV4All = false;
+		bool hasV6All = false;
+		for rawPart in parts {
+			string entry = rawPart.trim();
+			if (entry.isEmpty()) { continue; }
+			if (entry == "0.0.0.0/0") { hasV4All = true; }
+			if (entry == "::/0") { hasV6All = true; }
+			if (!cidrs.contains(entry)) { cidrs.push(entry); }
+		}
+		if (hasV4All && hasV6All) { return "All IPv4 and IPv6 traffic (0.0.0.0/0, ::/0)"; }
+		if (hasV4All) { return "All IPv4 traffic (0.0.0.0/0)"; }
+		if (hasV6All) { return "All IPv6 traffic (::/0)"; }
+		if (cidrs.isEmpty()) { return ""; }
+		return f"Split tunnel routes: {Strings.join(cidrs, ", ")}";
 	}
 
 	private class string stripComment(string line) {
@@ -113,23 +139,26 @@ class WireGuardProfile {
 			}
 		}
 		bool hasEndpoint = !endpoint.isEmpty();
+		bool hasAddress = !address.isEmpty();
 		string resolvedEndpoint = hasEndpoint ? endpoint : "Not specified";
-		string resolvedAddress = !address.isEmpty() ? address : "Not specified";
-		string resolvedRouting = WireGuardProfile.summarizeRouting(Strings.join(allowedGroups, ", "));
-		return WireGuardProfile(path, name, resolvedEndpoint, resolvedAddress, resolvedRouting, exists, hasEndpoint);
+		string resolvedAddress = hasAddress ? address : "Not specified";
+		string joinedAllowed = Strings.join(allowedGroups, ", ");
+		string resolvedRouting = WireGuardProfile.summarizeRouting(joinedAllowed);
+		string resolvedRoutingTip = WireGuardProfile.routingToolTipFor(joinedAllowed);
+		return WireGuardProfile(path, name, resolvedEndpoint, resolvedAddress, resolvedRouting, exists, hasEndpoint, hasAddress, resolvedRoutingTip);
 	}
 
 	class WireGuardProfile fromFile(string path) {
 		if (path.isEmpty()) { return WireGuardProfile.empty(); }
 		string name = WireGuardProfile.displayNameForPath(path);
 		if (!FileSystem.isFile(path)) {
-			return WireGuardProfile(path, name, "File not found", "Unavailable", "Unavailable", false, false);
+			return WireGuardProfile(path, name, "File not found", "Unavailable", "Unavailable", false, false, false, "");
 		}
 		try {
 			string content = Path.readAll(path);
 			return WireGuardProfile.fromText(path, content, true);
 		} catch (string ignored) {
-			return WireGuardProfile(path, name, "Unreadable file", "Unavailable", "Unavailable", false, false);
+			return WireGuardProfile(path, name, "Unreadable file", "Unavailable", "Unavailable", false, false, false, "");
 		}
 	}
 

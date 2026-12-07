@@ -1,10 +1,12 @@
 import Library.Core.Collections.Vector;
 import Library.Core.Math;
+import Library.Core.Text.Strings;
 import Library.Core.Time.Timer;
 import Library.Interop.Callback;
 import Library.Media.Image;
 import Library.System.FileSystem;
 import Library.System.Platform;
+import Library.System.Process;
 import Library.UI.Native;
 import Library.UI.Native.App;
 import Library.UI.Native.BackgroundDispatch;
@@ -14,7 +16,6 @@ import Library.UI.Native.IFilePicker;
 import Library.UI.Native.IImageView;
 import Library.UI.Native.ILabel;
 import Library.UI.Native.IPanel;
-import Library.UI.Native.IProgressIndicator;
 import Library.UI.Native.IView;
 import Library.UI.Native.IWindow;
 import Library.UI.Native.KeyChords;
@@ -44,7 +45,8 @@ enum VpnWorkKind {
 	VPN_WORK_REFRESH,
 	VPN_WORK_CONNECT,
 	VPN_WORK_DISCONNECT,
-	VPN_WORK_CHOOSE_SAVE
+	VPN_WORK_CHOOSE_SAVE,
+	VPN_WORK_CLEAR_RECENT
 };
 
 enum VpnMenuAction {
@@ -53,7 +55,12 @@ enum VpnMenuAction {
 	VPN_MENU_TUNNEL_PRIMARY = 201,
 	VPN_MENU_TUNNEL_REFRESH = 202,
 	VPN_MENU_TUNNEL_COPY_ENDPOINT = 203,
-	VPN_MENU_TUNNEL_COPY_PATH = 204
+	VPN_MENU_TUNNEL_COPY_PATH = 204,
+	VPN_MENU_TUNNEL_COPY_ADDRESS = 205,
+	VPN_MENU_TUNNEL_REVEAL_CONFIG = 206,
+	VPN_MENU_RECENT_BASE = 300,
+	VPN_MENU_RECENT_CLEAR = 310,
+	VPN_MENU_RECENT_EMPTY = 311
 };
 
 // Off-UI-thread tunnel / settings / profile-parsing job executed via GUI.dispatchBackground.
@@ -64,6 +71,7 @@ class VpnTunnelWork implements IBackgroundWork {
 	public ITunnel tunnel;
 	public string requestedFile;
 	public string file = "";
+	public Vector<string> recentFiles = [];
 	public WireGuardProfile profile = WireGuardProfile.empty();
 	public TunnelState state = TUNNEL_DOWN;
 	public string problem = "";
@@ -81,6 +89,9 @@ class VpnTunnelWork implements IBackgroundWork {
 		if (self.kind == VPN_WORK_CHOOSE_SAVE) {
 			try { self.settings.choose(self.requestedFile); }
 			catch (string error) { self.problem = error; self.hasProblem = true; }
+		} else if (self.kind == VPN_WORK_CLEAR_RECENT) {
+			try { self.settings.clearRecent(); }
+			catch (string error) { self.problem = error; self.hasProblem = true; }
 		} else if (self.kind == VPN_WORK_CONNECT) {
 			try {
 				string target = self.requestedFile.isEmpty() ? self.settings.file() : self.requestedFile;
@@ -94,6 +105,7 @@ class VpnTunnelWork implements IBackgroundWork {
 			catch (string error) { self.problem = error; self.hasProblem = true; }
 		}
 		self.file = self.settings.file();
+		self.recentFiles = self.settings.recentFiles();
 		self.profile = WireGuardProfile.fromFile(self.file);
 		self.state = self.tunnel.state();
 	}
@@ -140,6 +152,33 @@ class VpnClipboardCompletion implements IBackgroundCompletion {
 	public @ui void onComplete() { self.window.finishClipboardCopy(self.work.copied, self.forErrorBanner); }
 
 	public @ui void onError(string error) { self.window.finishClipboardCopy(false, self.forErrorBanner); }
+}
+
+// Reveals a WireGuard config file in the platform file manager off the UI thread.
+class VpnRevealConfigWork implements IBackgroundWork {
+	private string path;
+
+	public VpnRevealConfigWork(string path) { self.path = path; }
+
+	public void run() {
+		if (self.path.isEmpty()) { return; }
+		try {
+			if (Platform.isApple()) {
+				ChildProcess.run("open", ["-R", self.path], timeoutMilliseconds=5000);
+			} else {
+				string dir = PathTools.dirname(self.path);
+				if (!dir.isEmpty()) { ChildProcess.run("xdg-open", [dir], timeoutMilliseconds=5000); }
+			}
+		} catch (string ignored) {}
+	}
+}
+
+class VpnNoOpCompletion implements IBackgroundCompletion {
+	public VpnNoOpCompletion() {}
+
+	public @ui void onComplete() {}
+
+	public @ui void onError(string error) {}
 }
 
 class VpnPrimaryButtonAction implements IButtonAction {
@@ -211,6 +250,13 @@ class VpnUptimeTickWork implements IApplicationWork {
 	public @ui void run() { self.window.onUptimeTick(); }
 }
 
+class VpnSpinnerTickWork implements IApplicationWork {
+	private VpnWindow window;
+	public VpnSpinnerTickWork(VpnWindow window) { self.window = window; }
+
+	public @ui void run() { self.window.onSpinnerTick(); }
+}
+
 class VpnCopyResetWork implements IApplicationWork {
 	private VpnWindow window;
 	private long long token;
@@ -244,8 +290,29 @@ class VpnPrimaryPointerHandler implements IViewPointerHandler {
 	public @ui bool pointer(AppPointerEvent event) { return self.window.onPrimaryButtonPointer(event); }
 }
 
+class VpnChangePointerHandler implements IViewPointerHandler {
+	private VpnWindow window;
+	public VpnChangePointerHandler(VpnWindow window) { self.window = window; }
+
+	public @ui bool pointer(AppPointerEvent event) { return self.window.onChangeButtonPointer(event); }
+}
+
+class VpnCopyErrorPointerHandler implements IViewPointerHandler {
+	private VpnWindow window;
+	public VpnCopyErrorPointerHandler(VpnWindow window) { self.window = window; }
+
+	public @ui bool pointer(AppPointerEvent event) { return self.window.onCopyErrorPointer(event); }
+}
+
+class VpnDismissErrorPointerHandler implements IViewPointerHandler {
+	private VpnWindow window;
+	public VpnDismissErrorPointerHandler(VpnWindow window) { self.window = window; }
+
+	public @ui bool pointer(AppPointerEvent event) { return self.window.onDismissErrorPointer(event); }
+}
+
 // Focused dark-studio WireGuard utility window with status hero, profile card,
-// non-destructive error banner, unified action footer, native menu bar, and tray sync.
+// non-destructive error banner, unified action footer, native menu bar, and recent switcher.
 class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private Settings settings;
 	private ITunnel tunnel;
@@ -256,10 +323,13 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private IImageView shieldView;
 	private IPanel statusDot;
 	private ILabel statusTitle;
-	private IProgressIndicator statusSpinner;
+	private IImageView statusSpinnerView;
 	private ILabel statusSubtitle;
 	private IPanel profileCard;
 	private ILabel profileNameLabel;
+	private IPanel changeButtonSurface;
+	private IImageView changeButtonIcon;
+	private ILabel changeButtonLabel;
 	private IButton changeButton;
 	private IPanel profileDivider;
 	private ILabel endpointKeyLabel;
@@ -273,22 +343,38 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private IPanel errorBanner;
 	private ILabel errorHeadlineLabel;
 	private ILabel errorCauseLabel;
+	private IPanel copyButtonSurface;
+	private ILabel copyButtonLabel;
 	private IButton copyErrorButton;
+	private IPanel dismissButtonSurface;
+	private IImageView dismissButtonIcon;
 	private IButton dismissErrorButton;
 	private IPanel primaryButtonSurface;
 	private ILabel primaryButtonLabel;
 	private IButton primaryButton;
 	private bool primaryHovered = false;
 	private bool primaryPressed = false;
+	private bool changeHovered = false;
+	private bool changePressed = false;
+	private bool changeIconEnabledRendered = true;
+	private bool changeIconInitialized = false;
+	private bool copyHovered = false;
+	private bool copyPressed = false;
+	private bool dismissHovered = false;
+	private bool dismissPressed = false;
+	private bool dismissIconHoveredRendered = false;
+	private bool dismissIconInitialized = false;
 	private ShieldIcons icons;
 	private ICallbackRegistration? menuBarReg = null;
 	private ICallbackRegistration? contextMenuReg = null;
 	private ICallbackRegistration? idleTimer = null;
 	private ICallbackRegistration? uptimeTimer = null;
+	private ICallbackRegistration? spinnerTimer = null;
 	private ICallbackRegistration? copyResetTimer = null;
 	private BackgroundDispatchHandle? activeActionHandle = null;
 	private BackgroundDispatchHandle? activeRefreshHandle = null;
 	private string file = "";
+	private Vector<string> recentFiles = [];
 	private WireGuardProfile profile = WireGuardProfile.empty();
 	private TunnelState tunnelState = TUNNEL_DOWN;
 	private VpnActionKind actionInFlight = VPN_ACTION_NONE;
@@ -298,14 +384,18 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private long long actionGeneration = 0LL;
 	private long long connectedSinceMs = -1LL;
 	private long long copyToken = 0LL;
+	private int spinnerStep = 0;
 	private string rawProblem = "";
 	private NormalizedError? activeError = null;
 	private bool copiedFeedback = false;
 	private double layoutWidth = 400.0;
 	private double layoutHeight = 316.0;
+	private double baseWindowHeight = 316.0;
+	private double errorExpansionDelta = 0.0;
+	private bool errorWindowExpanded = false;
 	private ShieldTone renderedShieldTone = SHIELD_TONE_DISCONNECTED;
 	private bool shieldInitialized = false;
-	private int renderedMenuStateKey = -1;
+	private string renderedMenuSignature = "";
 	private long long lastRenderTimestampNs = 0LL;
 
 	public VpnWindow(Settings settings, ITunnel tunnel, CallbackScope actions) {
@@ -330,8 +420,10 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.statusTitle = GUI.createLabel("Not connected");
 		self.statusTitle.setFont(18.0, true);
 		self.statusTitle.setTextColor(RGBA(242, 244, 248, 255));
-		self.statusSpinner = GUI.createProgressIndicator();
-		self.statusSpinner.setVisible(false);
+		self.statusSpinnerView = GUI.createImageView();
+		self.statusSpinnerView.setAccessibilityLabel("Connecting activity indicator");
+		self.statusSpinnerView.setImage(self.icons.spinnerFrame(0));
+		self.statusSpinnerView.setVisible(false);
 		self.statusSubtitle = GUI.createLabel("Select a WireGuard file to begin");
 		self.statusSubtitle.setFont(12.5, false);
 		self.statusSubtitle.setMonospacedDigits(true);
@@ -340,7 +432,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.heroCard.attach(self.shieldView);
 		self.heroCard.attach(self.statusDot);
 		self.heroCard.attach(self.statusTitle);
-		self.heroCard.attach(self.statusSpinner);
+		self.heroCard.attach(self.statusSpinnerView);
 		self.heroCard.attach(self.statusSubtitle);
 
 		// WireGuard profile card
@@ -351,11 +443,24 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.profileNameLabel.setTextColor(RGBA(242, 244, 248, 255));
 		self.profileNameLabel.setWrapping(false);
 
+		// Secondary button pill: Change...
+		self.changeButtonSurface = GUI.createPanel(RGBA(56, 61, 71, 255), 6.0);
+		self.changeButtonSurface.setBorder(RGBA(90, 97, 112, 255), 1.0);
+		self.changeButtonIcon = GUI.createImageView();
+		self.changeButtonIcon.setImage(self.icons.folderEnabled);
+		self.changeButtonLabel = GUI.createLabel("Change…");
+		self.changeButtonLabel.setFont(12.0, false);
+		self.changeButtonLabel.setTextColor(RGBA(236, 240, 248, 255));
+		self.changeButtonLabel.setWrapping(false);
+		self.changeButtonSurface.attach(self.changeButtonIcon);
+		self.changeButtonSurface.attach(self.changeButtonLabel);
+
 		self.changeButton = GUI.createButton("Change…");
-		self.changeButton.setRole(BUTTON_ROLE_SUBTLE);
+		self.changeButton.setRole(BUTTON_ROLE_DEFAULT);
 		self.changeButton.setFont(12.0);
 		self.changeButton.setCentered(true);
-		self.changeButton.setSystemSymbol("folder");
+		self.changeButton.setBordered(false);
+		self.changeButton.setTransparent(true);
 		self.changeButton.setCursor(VIEW_CURSOR_POINTER);
 		self.changeButton.setToolTip("Choose a different WireGuard configuration file (Cmd+O)");
 		self.changeButton.setAccessibilityLabel("Change WireGuard configuration");
@@ -378,6 +483,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.emptyBodyLabel.setWrapping(true);
 
 		self.profileCard.attach(self.profileNameLabel);
+		self.profileCard.attach(self.changeButtonSurface);
 		self.profileCard.attach(self.changeButton);
 		self.profileCard.attach(self.profileDivider);
 		self.profileCard.attach(self.endpointKeyLabel);
@@ -402,34 +508,58 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.errorCauseLabel.setTextColor(RGBA(255, 163, 158, 255));
 		self.errorCauseLabel.setWrapping(true);
 
+		// Secondary button pill: Copy
+		self.copyButtonSurface = GUI.createPanel(RGBA(255, 255, 255, 24), 6.0);
+		self.copyButtonSurface.setBorder(RGBA(255, 170, 164, 86), 1.0);
+		self.copyButtonLabel = GUI.createLabel("Copy");
+		self.copyButtonLabel.setFont(12.0, false);
+		self.copyButtonLabel.setAlignment(TEXT_ALIGN_CENTER);
+		self.copyButtonLabel.setTextColor(RGBA(255, 232, 230, 255));
+		self.copyButtonLabel.setWrapping(false);
+		self.copyButtonSurface.attach(self.copyButtonLabel);
+
 		self.copyErrorButton = GUI.createButton("Copy");
-		self.copyErrorButton.setRole(BUTTON_ROLE_SUBTLE);
-		self.copyErrorButton.setFont(11.5);
+		self.copyErrorButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.copyErrorButton.setFont(12.0);
 		self.copyErrorButton.setCentered(true);
+		self.copyErrorButton.setBordered(false);
+		self.copyErrorButton.setTransparent(true);
 		self.copyErrorButton.setCursor(VIEW_CURSOR_POINTER);
 		self.copyErrorButton.setToolTip("Copy error details to clipboard");
 		self.copyErrorButton.setAccessibilityLabel("Copy error details");
 
+		// Secondary button pill: Dismiss (24x24)
+		self.dismissButtonSurface = GUI.createPanel(RGBA(255, 255, 255, 24), 6.0);
+		self.dismissButtonSurface.setBorder(RGBA(255, 170, 164, 86), 1.0);
+		self.dismissButtonIcon = GUI.createImageView();
+		self.dismissButtonIcon.setImage(self.icons.xmarkNormal);
+		self.dismissButtonSurface.attach(self.dismissButtonIcon);
+
 		self.dismissErrorButton = GUI.createButton("");
-		self.dismissErrorButton.setRole(BUTTON_ROLE_SUBTLE);
-		self.dismissErrorButton.setFont(11.5);
-		self.dismissErrorButton.setSystemSymbol("xmark");
+		self.dismissErrorButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.dismissErrorButton.setFont(12.0);
+		self.dismissErrorButton.setBordered(false);
+		self.dismissErrorButton.setTransparent(true);
 		self.dismissErrorButton.setCursor(VIEW_CURSOR_POINTER);
 		self.dismissErrorButton.setToolTip("Dismiss error (Esc)");
 		self.dismissErrorButton.setAccessibilityLabel("Dismiss error");
 
 		self.errorBanner.attach(self.errorHeadlineLabel);
 		self.errorBanner.attach(self.errorCauseLabel);
+		self.errorBanner.attach(self.copyButtonSurface);
 		self.errorBanner.attach(self.copyErrorButton);
+		self.errorBanner.attach(self.dismissButtonSurface);
 		self.errorBanner.attach(self.dismissErrorButton);
 
-		// Unified primary footer button (semantic IPanel backing + transparent native IButton)
+		// Unified primary footer button (semantic IPanel backing + sibling transparent IButton)
 		self.primaryButtonSurface = GUI.createPanel(RGBA(10, 132, 255, 255), 8.0);
 		self.primaryButtonSurface.setBorder(RGBA(74, 168, 255, 110), 1.0);
 		self.primaryButtonLabel = GUI.createLabel("Choose WireGuard File…");
 		self.primaryButtonLabel.setFont(13.5, true);
 		self.primaryButtonLabel.setAlignment(TEXT_ALIGN_CENTER);
 		self.primaryButtonLabel.setTextColor(RGBA(255, 255, 255, 255));
+		self.primaryButtonSurface.attach(self.primaryButtonLabel);
+
 		self.primaryButton = GUI.createButton("Choose WireGuard File…");
 		self.primaryButton.setRole(BUTTON_ROLE_PRIMARY);
 		self.primaryButton.setFont(13.5);
@@ -438,21 +568,23 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.primaryButton.setTransparent(true);
 		self.primaryButton.setCursor(VIEW_CURSOR_POINTER);
 		self.primaryButton.setToolTip("Select a WireGuard .conf file to configure the tunnel (Cmd+O)");
-		self.primaryButtonSurface.attach(self.primaryButtonLabel);
-		self.primaryButtonSurface.attach(self.primaryButton);
 
 		self.root.attach(self.heroCard);
 		self.root.attach(self.profileCard);
 		self.root.attach(self.errorBanner);
 		self.root.attach(self.primaryButtonSurface);
+		self.root.attach(self.primaryButton);
 
 		self.window.attachRoot(self.root);
 
 		self.primaryButton.onAction(VpnPrimaryButtonAction(self), self.actions);
 		self.primaryButton.onPointer(VpnPrimaryPointerHandler(self), self.actions);
 		self.changeButton.onAction(VpnChangeButtonAction(self), self.actions);
+		self.changeButton.onPointer(VpnChangePointerHandler(self), self.actions);
 		self.copyErrorButton.onAction(VpnCopyErrorAction(self), self.actions);
+		self.copyErrorButton.onPointer(VpnCopyErrorPointerHandler(self), self.actions);
 		self.dismissErrorButton.onAction(VpnDismissErrorAction(self), self.actions);
+		self.dismissErrorButton.onPointer(VpnDismissErrorPointerHandler(self), self.actions);
 		self.profileCard.onPointer(VpnProfileCardPointerHandler(self), self.actions);
 		self.window.onKey(self, self.actions);
 		self.window.onStateChanged(VpnWindowStateObserver(self), self.actions);
@@ -491,6 +623,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 
 	public void open() {
 		self.file = self.settings.file();
+		self.recentFiles = self.settings.recentFiles();
 		self.profile = WireGuardProfile.fromFile(self.file);
 		self.tunnelState = self.tunnel.state();
 		if (self.tunnelState == TUNNEL_UP) { self.connectedSinceMs = MonotonicClock.milliseconds(); }
@@ -499,6 +632,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.window.show();
 		self.scheduleIdleRefresh();
 		self.syncUptimeTimer();
+		self.syncSpinnerTimer();
 	}
 
 	public void close() {
@@ -510,6 +644,9 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		var uptime = self.uptimeTimer;
 		self.uptimeTimer = null;
 		if (uptime != null) { uptime.cancel(); }
+		var spinner = self.spinnerTimer;
+		self.spinnerTimer = null;
+		if (spinner != null) { spinner.cancel(); }
 		var copyTimer = self.copyResetTimer;
 		self.copyResetTimer = null;
 		if (copyTimer != null) { copyTimer.cancel(); }
@@ -541,9 +678,11 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		if (self.closed || !self.profile.configured()) { return; }
 		if (self.actionInFlight != VPN_ACTION_NONE) { return; }
 		self.clearErrorState();
+		self.spinnerStep = 0;
 		self.actionInFlight = VPN_ACTION_CONNECT;
 		self.actionGeneration++;
 		self.render();
+		self.syncSpinnerTimer();
 		self.dispatchTunnelWork(VPN_WORK_CONNECT, self.file);
 	}
 
@@ -556,6 +695,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.actionInFlight = VPN_ACTION_DISCONNECT;
 		self.actionGeneration++;
 		self.render();
+		self.syncSpinnerTimer();
 		self.dispatchTunnelWork(VPN_WORK_DISCONNECT, "");
 	}
 
@@ -572,6 +712,23 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		if (current == VPN_UI_CONNECTING || current == VPN_UI_DISCONNECTING || current == VPN_UI_CONNECTED) { return; }
 		self.chooserOpen = true;
 		GUI.post(VpnOpenChooserWork(self));
+	}
+
+	public @ui void selectProfile(string targetPath) {
+		if (self.closed || targetPath.isEmpty()) { return; }
+		VpnUiPhase current = self.phase();
+		if (current == VPN_UI_CONNECTING || current == VPN_UI_DISCONNECTING || current == VPN_UI_CONNECTED) { return; }
+		self.clearErrorState();
+		self.actionGeneration++;
+		self.dispatchTunnelWork(VPN_WORK_CHOOSE_SAVE, targetPath);
+	}
+
+	public @ui void clearRecentProfiles() {
+		if (self.closed) { return; }
+		VpnUiPhase current = self.phase();
+		if (current == VPN_UI_CONNECTING || current == VPN_UI_DISCONNECTING || current == VPN_UI_CONNECTED) { return; }
+		self.actionGeneration++;
+		self.dispatchTunnelWork(VPN_WORK_CLEAR_RECENT, "");
 	}
 
 	public @ui(blocking) void runNativeFileChooser() {
@@ -597,9 +754,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			return;
 		}
 		if (chosen != null && chosen.length > 0 && !chosen.get(0).isEmpty()) {
-			self.clearErrorState();
-			self.actionGeneration++;
-			self.dispatchTunnelWork(VPN_WORK_CHOOSE_SAVE, chosen.get(0));
+			self.selectProfile(chosen.get(0));
 		}
 	}
 
@@ -620,9 +775,20 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.dispatchClipboard(self.profile.endpoint, false);
 	}
 
+	public @ui void copyTunnelIp() {
+		if (!self.profile.hasAddress) { return; }
+		self.dispatchClipboard(self.profile.address, false);
+	}
+
 	public @ui void copyConfigPath() {
 		if (!self.profile.configured()) { return; }
 		self.dispatchClipboard(self.profile.path, false);
+	}
+
+	public @ui void revealConfig() {
+		if (self.closed || !self.profile.configured() || !self.profile.exists) { return; }
+		var work = VpnRevealConfigWork(self.profile.path);
+		GUI.post(VpnSubmitBackgroundWork(self, work, VpnNoOpCompletion(), 0));
 	}
 
 	private @ui void dispatchClipboard(string text, bool forErrorBanner) {
@@ -636,6 +802,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.copiedFeedback = true;
 		self.copyToken++;
 		self.copyErrorButton.setTitle("Copied");
+		self.copyButtonLabel.setText("Copied");
+		self.styleCopySurface();
 		self.layout(self.layoutWidth, self.layoutHeight);
 		var prior = self.copyResetTimer;
 		self.copyResetTimer = null;
@@ -648,6 +816,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.copyResetTimer = null;
 		self.copiedFeedback = false;
 		self.copyErrorButton.setTitle("Copy");
+		self.copyButtonLabel.setText("Copy");
+		self.styleCopySurface();
 		if (self.activeError != null) { self.layout(self.layoutWidth, self.layoutHeight); }
 	}
 
@@ -680,6 +850,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		}
 		TunnelState previous = self.tunnelState;
 		self.file = work.file;
+		self.recentFiles = work.recentFiles;
 		self.profile = work.profile;
 		self.tunnelState = work.state;
 		if (self.tunnelState == TUNNEL_UP) {
@@ -691,13 +862,19 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		}
 		self.render();
 		self.syncUptimeTimer();
+		self.syncSpinnerTimer();
 	}
 
 	private @ui void clearErrorState() {
 		self.rawProblem = "";
 		self.activeError = null;
 		self.copiedFeedback = false;
+		self.copyHovered = false;
+		self.copyPressed = false;
+		self.dismissHovered = false;
+		self.dismissPressed = false;
 		self.copyErrorButton.setTitle("Copy");
+		self.copyButtonLabel.setText("Copy");
 		var prior = self.copyResetTimer;
 		self.copyResetTimer = null;
 		if (prior != null) { prior.cancel(); }
@@ -708,6 +885,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.activeError = WireGuardProfile.normalizeError(message);
 		self.copiedFeedback = false;
 		self.copyErrorButton.setTitle("Copy");
+		self.copyButtonLabel.setText("Copy");
 	}
 
 	private @ui void scheduleIdleRefresh() {
@@ -749,12 +927,59 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.uptimeTimer = GUI.postAfter(1.0, VpnUptimeTickWork(self));
 	}
 
+	private @ui void syncSpinnerTimer() {
+		if (self.closed) { return; }
+		VpnUiPhase current = self.phase();
+		bool needSpin = current == VPN_UI_CONNECTING || current == VPN_UI_DISCONNECTING;
+		if (!needSpin) {
+			var prior = self.spinnerTimer;
+			self.spinnerTimer = null;
+			if (prior != null) { prior.cancel(); }
+			return;
+		}
+		self.statusSpinnerView.setImage(self.icons.spinnerFrame(self.spinnerStep));
+		if (self.spinnerTimer == null) {
+			self.spinnerTimer = GUI.postAfter(0.08, VpnSpinnerTickWork(self));
+		}
+	}
+
+	public @ui void onSpinnerTick() {
+		self.spinnerTimer = null;
+		if (self.closed || !self.window.isOpen()) { return; }
+		VpnUiPhase current = self.phase();
+		if (current != VPN_UI_CONNECTING && current != VPN_UI_DISCONNECTING) { return; }
+		self.spinnerStep = (self.spinnerStep + 1) % 12;
+		self.statusSpinnerView.setImage(self.icons.spinnerFrame(self.spinnerStep));
+		self.spinnerTimer = GUI.postAfter(0.08, VpnSpinnerTickWork(self));
+	}
+
 	public @ui void onWindowStateChanged(WindowState state) {
 		if (self.closed || !self.window.isOpen()) { return; }
 		if (state.width <= 0.0 || state.height <= 0.0) { return; }
-		if (state.width != self.layoutWidth || state.height != self.layoutHeight) {
-			self.layout(state.width, state.height);
+		bool widthChanged = Math.abs(state.width - self.layoutWidth) >= 0.5;
+		bool heightChanged = Math.abs(state.height - self.layoutHeight) >= 0.5;
+		if (!widthChanged && !heightChanged) { return; }
+
+		if (self.errorWindowExpanded && self.activeError != null) {
+			if (widthChanged) {
+				double neededDelta = self.computeErrorBannerHeight(state.width) + 12.0;
+				if (Math.abs(neededDelta - self.errorExpansionDelta) >= 0.5) {
+					self.errorExpansionDelta = neededDelta;
+					self.window.setMinimumContentSize(360.0, 296.0 + neededDelta);
+					double targetH = self.baseWindowHeight + neededDelta;
+					if (targetH < 296.0 + neededDelta) { targetH = 296.0 + neededDelta; }
+					if (Math.abs(state.height - targetH) >= 0.5) {
+						self.window.setContentSize(state.width, targetH);
+					}
+				}
+			} else {
+				double inferredBase = state.height - self.errorExpansionDelta;
+				if (inferredBase >= 296.0) { self.baseWindowHeight = inferredBase; }
+			}
+		} else if (!self.errorWindowExpanded) {
+			self.baseWindowHeight = state.height;
 		}
+		self.layout(self.window.contentWidth(), self.window.contentHeight());
 	}
 
 	public @ui bool onPrimaryButtonPointer(AppPointerEvent event) {
@@ -763,6 +988,39 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		else if (event.action == APP_POINTER_EXITED) { self.primaryHovered = false; self.primaryPressed = false; self.stylePrimarySurface(); }
 		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.primaryPressed = true; self.stylePrimarySurface(); }
 		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.primaryPressed = false; self.stylePrimarySurface(); }
+		return false;
+	}
+
+	public @ui bool onChangeButtonPointer(AppPointerEvent event) {
+		if (self.closed) { return false; }
+		if (!self.changeButton.isEnabled()) {
+			self.changeHovered = false;
+			self.changePressed = false;
+			self.styleChangeSurface();
+			return false;
+		}
+		if (event.action == APP_POINTER_ENTERED) { self.changeHovered = true; self.styleChangeSurface(); }
+		else if (event.action == APP_POINTER_EXITED) { self.changeHovered = false; self.changePressed = false; self.styleChangeSurface(); }
+		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.changePressed = true; self.styleChangeSurface(); }
+		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.changePressed = false; self.styleChangeSurface(); }
+		return false;
+	}
+
+	public @ui bool onCopyErrorPointer(AppPointerEvent event) {
+		if (self.closed) { return false; }
+		if (event.action == APP_POINTER_ENTERED) { self.copyHovered = true; self.styleCopySurface(); }
+		else if (event.action == APP_POINTER_EXITED) { self.copyHovered = false; self.copyPressed = false; self.styleCopySurface(); }
+		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.copyPressed = true; self.styleCopySurface(); }
+		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.copyPressed = false; self.styleCopySurface(); }
+		return false;
+	}
+
+	public @ui bool onDismissErrorPointer(AppPointerEvent event) {
+		if (self.closed) { return false; }
+		if (event.action == APP_POINTER_ENTERED) { self.dismissHovered = true; self.styleDismissSurface(); }
+		else if (event.action == APP_POINTER_EXITED) { self.dismissHovered = false; self.dismissPressed = false; self.styleDismissSurface(); }
+		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.dismissPressed = true; self.styleDismissSurface(); }
+		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.dismissPressed = false; self.styleDismissSurface(); }
 		return false;
 	}
 
@@ -790,14 +1048,118 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		}
 	}
 
+	private @ui void styleChangeSurface() {
+		bool enabled = self.changeButton.isEnabled();
+		if (!enabled) {
+			self.changeHovered = false;
+			self.changePressed = false;
+			self.changeButtonSurface.setFill(RGBA(36, 39, 46, 255));
+			self.changeButtonSurface.setBorder(RGBA(50, 54, 64, 255), 1.0);
+			self.changeButtonLabel.setTextColor(RGBA(104, 111, 124, 255));
+			self.changeButton.setCursor(VIEW_CURSOR_DEFAULT);
+		} else if (self.changePressed) {
+			self.changeButtonSurface.setFill(RGBA(44, 48, 56, 255));
+			self.changeButtonSurface.setBorder(RGBA(76, 82, 95, 255), 1.0);
+			self.changeButtonLabel.setTextColor(RGBA(216, 222, 234, 255));
+			self.changeButton.setCursor(VIEW_CURSOR_POINTER);
+		} else if (self.changeHovered) {
+			self.changeButtonSurface.setFill(RGBA(68, 74, 86, 255));
+			self.changeButtonSurface.setBorder(RGBA(112, 120, 138, 255), 1.0);
+			self.changeButtonLabel.setTextColor(RGBA(255, 255, 255, 255));
+			self.changeButton.setCursor(VIEW_CURSOR_POINTER);
+		} else {
+			self.changeButtonSurface.setFill(RGBA(54, 59, 69, 255));
+			self.changeButtonSurface.setBorder(RGBA(88, 95, 110, 255), 1.0);
+			self.changeButtonLabel.setTextColor(RGBA(236, 240, 248, 255));
+			self.changeButton.setCursor(VIEW_CURSOR_POINTER);
+		}
+		if (!self.changeIconInitialized || self.changeIconEnabledRendered != enabled) {
+			self.changeButtonIcon.setImage(enabled ? self.icons.folderEnabled : self.icons.folderDisabled);
+			self.changeIconEnabledRendered = enabled;
+			self.changeIconInitialized = true;
+		}
+	}
+
+	private @ui void styleCopySurface() {
+		if (self.copyPressed) {
+			self.copyButtonSurface.setFill(RGBA(255, 255, 255, 16));
+			self.copyButtonSurface.setBorder(RGBA(255, 154, 148, 68), 1.0);
+			self.copyButtonLabel.setTextColor(RGBA(242, 206, 204, 255));
+		} else if (self.copyHovered) {
+			self.copyButtonSurface.setFill(RGBA(255, 255, 255, 42));
+			self.copyButtonSurface.setBorder(RGBA(255, 194, 188, 120), 1.0);
+			self.copyButtonLabel.setTextColor(RGBA(255, 255, 255, 255));
+		} else {
+			self.copyButtonSurface.setFill(RGBA(255, 255, 255, 26));
+			self.copyButtonSurface.setBorder(RGBA(255, 170, 164, 92), 1.0);
+			self.copyButtonLabel.setTextColor(RGBA(255, 232, 230, 255));
+		}
+	}
+
+	private @ui void styleDismissSurface() {
+		if (self.dismissPressed) {
+			self.dismissButtonSurface.setFill(RGBA(255, 255, 255, 16));
+			self.dismissButtonSurface.setBorder(RGBA(255, 154, 148, 68), 1.0);
+		} else if (self.dismissHovered) {
+			self.dismissButtonSurface.setFill(RGBA(255, 255, 255, 42));
+			self.dismissButtonSurface.setBorder(RGBA(255, 194, 188, 120), 1.0);
+		} else {
+			self.dismissButtonSurface.setFill(RGBA(255, 255, 255, 26));
+			self.dismissButtonSurface.setBorder(RGBA(255, 170, 164, 92), 1.0);
+		}
+		if (!self.dismissIconInitialized || self.dismissIconHoveredRendered != self.dismissHovered) {
+			self.dismissButtonIcon.setImage(self.dismissHovered ? self.icons.xmarkHovered : self.icons.xmarkNormal);
+			self.dismissIconHoveredRendered = self.dismissHovered;
+			self.dismissIconInitialized = true;
+		}
+	}
+
+	private string revealConfigLabel() { return Platform.isApple() ? "Reveal Config in Finder" : "Reveal Config in File Manager"; }
+
+	private string recentMenuTitle(string path, int count) {
+		string stem = WireGuardProfile.displayNameForPath(path);
+		int dupCount = 0;
+		for (int i = 0; i < count; i++) {
+			if (WireGuardProfile.displayNameForPath(self.recentFiles.get(i)) == stem) { dupCount++; }
+		}
+		if (dupCount > 1) {
+			string parent = PathTools.basename(PathTools.dirname(path));
+			if (!parent.isEmpty()) { return f"{stem} ({parent})"; }
+		}
+		return stem;
+	}
+
+	private Menu buildRecentProfilesMenu(bool canChange) {
+		var recentMenu = Menu("Recent Profiles");
+		if (self.recentFiles.isEmpty()) {
+			recentMenu.add((int)VPN_MENU_RECENT_EMPTY, "No Recent Profiles", false);
+			return recentMenu;
+		}
+		int count = self.recentFiles.length < 5 ? self.recentFiles.length : 5;
+		for (int i = 0; i < count; i++) {
+			string path = self.recentFiles.get(i);
+			string title = self.recentMenuTitle(path, count);
+			bool isActive = !self.file.isEmpty() && path == self.file;
+			recentMenu.add((int)VPN_MENU_RECENT_BASE + i, title, canChange, isActive);
+		}
+		recentMenu.addSeparator();
+		recentMenu.add((int)VPN_MENU_RECENT_CLEAR, "Clear Recent", canChange);
+		return recentMenu;
+	}
+
+	public Menu buildProfileContextMenu() {
+		VpnUiPhase current = self.phase();
+		bool canChange = current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED;
+		bool canReveal = self.profile.configured() && self.profile.exists;
+		return Menu("Profile").add((int)VPN_MENU_FILE_CHOOSE, "Change Configuration…", canChange).addSubmenu(self.buildRecentProfilesMenu(canChange), canChange).addSeparator().add((int)VPN_MENU_TUNNEL_COPY_ENDPOINT, "Copy Endpoint", self.profile.hasEndpoint).add((int)VPN_MENU_TUNNEL_COPY_ADDRESS, "Copy Tunnel IP", self.profile.hasAddress).add((int)VPN_MENU_TUNNEL_COPY_PATH, "Copy Config Path", self.profile.configured()).add((int)VPN_MENU_TUNNEL_REVEAL_CONFIG, self.revealConfigLabel(), canReveal).addSeparator().add((int)VPN_MENU_TUNNEL_REFRESH, "Refresh Status", true);
+	}
+
 	public @ui bool onProfileCardPointer(AppPointerEvent event) {
 		if (self.closed || event.action != APP_POINTER_PRESSED) { return false; }
 		bool contextClick = event.button == APP_POINTER_BUTTON_SECONDARY || (Platform.isApple() && event.button == APP_POINTER_BUTTON_PRIMARY && event.modifiers.control);
 		if (!contextClick) { return false; }
 		if (!GUI.hasNativeContextMenus()) { return false; }
-		VpnUiPhase current = self.phase();
-		bool canChange = current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED;
-		var menu = Menu("Profile").add((int)VPN_MENU_FILE_CHOOSE, "Change Configuration…", canChange).addSeparator().add((int)VPN_MENU_TUNNEL_COPY_ENDPOINT, "Copy Endpoint", self.profile.hasEndpoint).add((int)VPN_MENU_TUNNEL_COPY_PATH, "Copy Config Path", self.profile.configured()).addSeparator().add((int)VPN_MENU_TUNNEL_REFRESH, "Refresh Status", true);
+		var menu = self.buildProfileContextMenu();
 		var prior = self.contextMenuReg;
 		self.contextMenuReg = null;
 		if (prior != null) { prior.cancel(); }
@@ -810,13 +1172,17 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		bool primary = Platform.isApple() ? event.modifiers.command : event.modifiers.control;
 		bool noMods = !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.command;
 		bool onlyPrimary = primary && !event.modifiers.shift && !event.modifiers.alt && (Platform.isApple() ? !event.modifiers.control : !event.modifiers.command);
+		VpnUiPhase current = self.phase();
 
 		if (event.key == APP_KEY_ESCAPE && noMods) {
 			if (self.activeError != null) {
 				self.dismissError();
 				return true;
 			}
-			VpnUiPhase current = self.phase();
+			if (current == VPN_UI_CONNECTING) {
+				self.disconnect();
+				return true;
+			}
 			if (current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED || current == VPN_UI_CONNECTED) {
 				self.close();
 				self.window.close();
@@ -825,7 +1191,17 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			}
 			return false;
 		}
+		if (event.key == APP_KEY_PERIOD && onlyPrimary) {
+			if (current == VPN_UI_CONNECTING) {
+				self.disconnect();
+				return true;
+			}
+			return false;
+		}
 		if ((event.key == APP_KEY_ENTER && (noMods || onlyPrimary)) || (event.key == APP_KEY_SPACE && noMods)) {
+			if (current == VPN_UI_CONNECTING || current == VPN_UI_DISCONNECTING) {
+				return true;
+			}
 			self.invokePrimaryAction();
 			return true;
 		}
@@ -850,27 +1226,44 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		} else if (id == (int)VPN_MENU_TUNNEL_PRIMARY) { self.invokePrimaryAction(); }
 		else if (id == (int)VPN_MENU_TUNNEL_REFRESH) { self.refresh(); }
 		else if (id == (int)VPN_MENU_TUNNEL_COPY_ENDPOINT) { self.copyEndpoint(); }
+		else if (id == (int)VPN_MENU_TUNNEL_COPY_ADDRESS) { self.copyTunnelIp(); }
 		else if (id == (int)VPN_MENU_TUNNEL_COPY_PATH) { self.copyConfigPath(); }
+		else if (id == (int)VPN_MENU_TUNNEL_REVEAL_CONFIG) { self.revealConfig(); }
+		else if (id == (int)VPN_MENU_RECENT_CLEAR) { self.clearRecentProfiles(); }
+		else if (id >= (int)VPN_MENU_RECENT_BASE && id < (int)VPN_MENU_RECENT_BASE + 5) {
+			int idx = id - (int)VPN_MENU_RECENT_BASE;
+			if (idx >= 0 && idx < self.recentFiles.length) {
+				self.selectProfile(self.recentFiles.get(idx));
+			}
+		}
 	}
 
 	private @ui void syncMenuBar(bool force = false) {
 		if (self.closed || !GUI.hasSystemMenuBar()) { return; }
 		VpnUiPhase current = self.phase();
-		int stateKey = (int)current * 16 + (self.profile.configured() ? 4 : 0) + (self.profile.hasEndpoint ? 2 : 0);
-		if (!force && stateKey == self.renderedMenuStateKey) { return; }
-		self.renderedMenuStateKey = stateKey;
+		int flags = (int)current * 32 + (self.profile.configured() ? 16 : 0) + (self.profile.hasEndpoint ? 8 : 0) + (self.profile.hasAddress ? 4 : 0) + (self.profile.exists ? 2 : 0);
+		string signature = f"{flags}|{self.file}|{Strings.join(self.recentFiles, "\n")}";
+		if (!force && signature == self.renderedMenuSignature) { return; }
+		self.renderedMenuSignature = signature;
 
 		bool canChange = current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED;
 		bool canPrimary = current != VPN_UI_DISCONNECTING;
+		bool canReveal = self.profile.configured() && self.profile.exists;
 		string primaryLabel = "Connect";
+		KeyChord? primaryChord = KeyChord.parse("Primary+Enter");
 		if (current == VPN_UI_FIRST_RUN) { primaryLabel = "Choose WireGuard File…"; }
-		else if (current == VPN_UI_CONNECTING) { primaryLabel = "Cancel Connection"; }
-		else if (current == VPN_UI_CONNECTED) { primaryLabel = "Disconnect"; }
-		else if (current == VPN_UI_DISCONNECTING) { primaryLabel = "Disconnecting…"; }
+		else if (current == VPN_UI_CONNECTING) {
+			primaryLabel = "Cancel Connection";
+			primaryChord = KeyChord.parse("Primary+.");
+		} else if (current == VPN_UI_CONNECTED) { primaryLabel = "Disconnect"; }
+		else if (current == VPN_UI_DISCONNECTING) {
+			primaryLabel = "Disconnecting…";
+			primaryChord = null;
+		}
 
-		var fileMenu = Menu("File").add((int)VPN_MENU_FILE_CHOOSE, "Choose Configuration…", canChange, false, KeyChord.parse("Primary+O")).addSeparator().add((int)VPN_MENU_FILE_CLOSE, "Close Window", true, false, KeyChord.parse("Primary+W"));
+		var fileMenu = Menu("File").add((int)VPN_MENU_FILE_CHOOSE, "Choose Configuration…", canChange, false, KeyChord.parse("Primary+O")).addSubmenu(self.buildRecentProfilesMenu(canChange), canChange).addSeparator().add((int)VPN_MENU_FILE_CLOSE, "Close Window", true, false, KeyChord.parse("Primary+W"));
 
-		var tunnelMenu = Menu("Tunnel").add((int)VPN_MENU_TUNNEL_PRIMARY, primaryLabel, canPrimary, false, KeyChord.parse("Primary+Enter")).add((int)VPN_MENU_TUNNEL_REFRESH, "Refresh Status", true, false, KeyChord.parse("Primary+R")).addSeparator().add((int)VPN_MENU_TUNNEL_COPY_ENDPOINT, "Copy Endpoint", self.profile.hasEndpoint).add((int)VPN_MENU_TUNNEL_COPY_PATH, "Copy Config Path", self.profile.configured());
+		var tunnelMenu = Menu("Tunnel").add((int)VPN_MENU_TUNNEL_PRIMARY, primaryLabel, canPrimary, false, primaryChord).add((int)VPN_MENU_TUNNEL_REFRESH, "Refresh Status", true, false, KeyChord.parse("Primary+R")).addSeparator().add((int)VPN_MENU_TUNNEL_COPY_ENDPOINT, "Copy Endpoint", self.profile.hasEndpoint).add((int)VPN_MENU_TUNNEL_COPY_ADDRESS, "Copy Tunnel IP", self.profile.hasAddress).add((int)VPN_MENU_TUNNEL_COPY_PATH, "Copy Config Path", self.profile.configured()).add((int)VPN_MENU_TUNNEL_REVEAL_CONFIG, self.revealConfigLabel(), canReveal);
 
 		var bar = MenuBar("VPN").add(fileMenu).add(tunnelMenu);
 		var prior = self.menuBarReg;
@@ -888,14 +1281,72 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 				if (delta > 0LL) { elapsedSec = delta / 1000LL; }
 			}
 			self.statusSubtitle.setText(f"Protected · {WireGuardProfile.formatUptime(elapsedSec)}");
+			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
 		} else if (current == VPN_UI_CONNECTING) {
 			self.statusSubtitle.setText("Establishing WireGuard handshake…");
+			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
 		} else if (current == VPN_UI_DISCONNECTING) {
 			self.statusSubtitle.setText("Closing WireGuard tunnel…");
+			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+		} else if (self.activeError != null) {
+			self.statusSubtitle.setText("Last connection attempt failed");
+			self.statusSubtitle.setTextColor(RGBA(235, 158, 152, 255));
 		} else if (current == VPN_UI_DISCONNECTED) {
 			self.statusSubtitle.setText("Ready to connect");
+			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
 		} else {
 			self.statusSubtitle.setText("Select a WireGuard file to begin");
+			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+		}
+	}
+
+	private @ui double computeErrorBannerHeight(double width) {
+		double w = width < 320.0 ? 320.0 : width;
+		double contentW = w - 32.0;
+		double errUsableW = contentW - 2.0 - 30.0;
+		if (errUsableW < 120.0) { errUsableW = 120.0; }
+		self.errorCauseLabel.arrange(15.0, 36.0, errUsableW, 60.0);
+		double measured = Math.ceil(self.errorCauseLabel.fittingHeight());
+		int charsPerLine = (int)Math.floor(errUsableW / 6.1);
+		if (charsPerLine < 24) { charsPerLine = 24; }
+		int textLen = self.errorCauseLabel.text().length;
+		int estLines = textLen > 0 ? ((textLen + charsPerLine - 1) / charsPerLine) : 1;
+		double estHeight = (double)estLines * 14.5;
+		double needed = measured > estHeight ? measured : estHeight;
+		double causeH = Math.ceil(needed) + 14.0;
+		if (causeH < 42.0) { causeH = 42.0; }
+		if (causeH > 96.0) { causeH = 96.0; }
+		// 2px panel borders + 8px top pad + 24px action row + 4px gap + causeH + 4px bottom pad
+		return 42.0 + causeH;
+	}
+
+	private @ui void syncErrorWindowHeight() {
+		if (self.closed || !self.window.isOpen()) { return; }
+		if (self.activeError != null) {
+			double errH = self.computeErrorBannerHeight(self.layoutWidth);
+			double neededDelta = errH + 12.0;
+			if (!self.errorWindowExpanded) {
+				self.baseWindowHeight = self.layoutHeight;
+				if (self.baseWindowHeight < 296.0) { self.baseWindowHeight = 296.0; }
+				self.errorWindowExpanded = true;
+			}
+			self.errorExpansionDelta = neededDelta;
+			double targetH = self.baseWindowHeight + neededDelta;
+			self.window.setMinimumContentSize(360.0, 296.0 + neededDelta);
+			if (Math.abs(self.window.contentHeight() - targetH) >= 0.5) {
+				self.window.setContentSize(self.layoutWidth, targetH);
+			}
+			self.layoutHeight = self.window.contentHeight();
+		} else if (self.errorWindowExpanded) {
+			double restoreH = self.baseWindowHeight;
+			if (restoreH < 296.0) { restoreH = 296.0; }
+			self.errorWindowExpanded = false;
+			self.errorExpansionDelta = 0.0;
+			self.window.setMinimumContentSize(360.0, 296.0);
+			if (Math.abs(self.window.contentHeight() - restoreH) >= 0.5) {
+				self.window.setContentSize(self.layoutWidth, restoreH);
+			}
+			self.layoutHeight = self.window.contentHeight();
 		}
 	}
 
@@ -905,6 +1356,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		RGBA dotColor = RGBA(142, 149, 162, 255);
 		RGBA heroBorder = RGBA(46, 50, 59, 255);
 		bool spinning = false;
+		bool showError = self.activeError != null;
 
 		if (current == VPN_UI_CONNECTED) {
 			tone = SHIELD_TONE_CONNECTED;
@@ -926,7 +1378,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			self.primaryButtonLabel.setText("Cancel");
 			self.primaryButton.setRole(BUTTON_ROLE_DEFAULT);
 			self.primaryButton.setEnabled(true);
-			self.primaryButton.setToolTip("Cancel the connection attempt (Return)");
+			self.primaryButton.setToolTip("Cancel the connection attempt (Esc)");
 		} else if (current == VPN_UI_DISCONNECTING) {
 			tone = SHIELD_TONE_CONNECTING;
 			dotColor = RGBA(245, 166, 35, 255);
@@ -939,6 +1391,11 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			self.primaryButton.setEnabled(false);
 			self.primaryButton.setToolTip("Disconnecting the WireGuard VPN tunnel");
 		} else if (current == VPN_UI_DISCONNECTED) {
+			if (showError) {
+				tone = SHIELD_TONE_ERROR;
+				dotColor = RGBA(235, 87, 80, 255);
+				heroBorder = RGBA(255, 69, 58, 72);
+			}
 			self.statusTitle.setText("Not connected");
 			self.primaryButton.setTitle("Connect");
 			self.primaryButtonLabel.setText("Connect");
@@ -946,6 +1403,11 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			self.primaryButton.setEnabled(true);
 			self.primaryButton.setToolTip("Connect the WireGuard VPN tunnel (Return)");
 		} else {
+			if (showError) {
+				tone = SHIELD_TONE_ERROR;
+				dotColor = RGBA(235, 87, 80, 255);
+				heroBorder = RGBA(255, 69, 58, 72);
+			}
 			self.statusTitle.setText("Not connected");
 			self.primaryButton.setTitle("Choose WireGuard File…");
 			self.primaryButtonLabel.setText("Choose WireGuard File…");
@@ -962,12 +1424,13 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		}
 		self.statusDot.setFill(dotColor);
 		self.heroCard.setBorder(heroBorder, 1.0);
-		self.statusSpinner.setVisible(spinning);
-		self.statusSpinner.setRunning(spinning);
+		self.statusSpinnerView.setVisible(spinning);
+		if (spinning) { self.statusSpinnerView.setImage(self.icons.spinnerFrame(self.spinnerStep)); }
 		self.updateSubtitleText();
 
 		bool configured = self.profile.configured();
 		self.profileNameLabel.setVisible(configured);
+		self.changeButtonSurface.setVisible(configured);
 		self.changeButton.setVisible(configured);
 		self.profileDivider.setVisible(configured);
 		self.endpointKeyLabel.setVisible(configured);
@@ -985,22 +1448,35 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			self.endpointValueLabel.setText(self.profile.endpoint);
 			self.addressValueLabel.setText(self.profile.address);
 			self.routingValueLabel.setText(self.profile.routing);
+			self.routingValueLabel.setToolTip(self.profile.routingToolTip);
 			bool canChange = current == VPN_UI_DISCONNECTED;
 			self.changeButton.setEnabled(canChange);
-			self.changeButton.setToolTip(canChange ? "Choose a different WireGuard configuration file (Cmd+O)" : "Disconnect the tunnel before changing configuration");
+			string changeTip = "Choose a different WireGuard configuration file (Cmd+O)";
+			if (current == VPN_UI_CONNECTING) {
+				changeTip = "Cancel the connection attempt before changing configuration";
+			} else if (!canChange) {
+				changeTip = "Disconnect the tunnel before changing configuration";
+			}
+			self.changeButton.setToolTip(changeTip);
+			self.styleChangeSurface();
 		} else {
 			self.profileNameLabel.setToolTip("");
+			self.routingValueLabel.setToolTip("");
 		}
 
 		var err = self.activeError;
-		bool showError = err != null;
-		self.errorBanner.setVisible(showError);
+		self.errorBanner.setVisible(err != null);
 		if (err != null) {
 			self.errorHeadlineLabel.setText(err.headline);
 			self.errorCauseLabel.setText(err.cause);
-			self.copyErrorButton.setTitle(self.copiedFeedback ? "Copied" : "Copy");
+			string copyTitle = self.copiedFeedback ? "Copied" : "Copy";
+			self.copyErrorButton.setTitle(copyTitle);
+			self.copyButtonLabel.setText(copyTitle);
+			self.styleCopySurface();
+			self.styleDismissSurface();
 		}
 
+		self.syncErrorWindowHeight();
 		self.syncMenuBar();
 		self.layout(self.layoutWidth, self.layoutHeight);
 		self.lastRenderTimestampNs = MonotonicClock.nanoseconds();
@@ -1020,23 +1496,25 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		double btnInnerW = contentW - 2.0;
 		double btnInnerH = footerH - 2.0;
 		self.primaryButtonLabel.arrange(8.0, Math.floor((btnInnerH - 18.0) * 0.5), btnInnerW - 16.0, 18.0);
-		self.primaryButton.arrange(0.0, 0.0, btnInnerW, btnInnerH);
+		self.primaryButton.arrange(margin, footerY, contentW, footerH);
 
 		bool showError = self.activeError != null;
-		double topMargin = showError ? (h >= 310.0 ? 14.0 : 12.0) : margin;
-		double heroH = showError ? (h >= 310.0 ? 58.0 : 54.0) : (h >= 310.0 ? 68.0 : 64.0);
-		double gap1 = showError ? (h >= 310.0 ? 8.0 : 6.0) : (h >= 310.0 ? 12.0 : 10.0);
-		double gapFooter = showError ? (h >= 310.0 ? 10.0 : 8.0) : (h >= 310.0 ? 14.0 : 12.0);
+		double gapError = 12.0;
+		double errorH = showError ? self.computeErrorBannerHeight(w) : 0.0;
+		double errorBlockH = showError ? (errorH + gapError) : 0.0;
+		double effectiveBaseH = showError ? (h - errorBlockH) : h;
+
+		double topMargin = margin;
+		double heroH = effectiveBaseH >= 310.0 ? 68.0 : 64.0;
+		double gap1 = effectiveBaseH >= 310.0 ? 12.0 : 10.0;
+		double gapFooter = effectiveBaseH >= 310.0 ? 14.0 : 12.0;
 		double profileY = topMargin + heroH + gap1;
 		double profileH = 0.0;
 		double errorY = 0.0;
-		double errorH = 0.0;
 
 		if (showError) {
-			double gap2 = h >= 310.0 ? 8.0 : 6.0;
-			errorH = h >= 310.0 ? 64.0 : 60.0;
 			errorY = footerY - gapFooter - errorH;
-			profileH = errorY - gap2 - profileY;
+			profileH = errorY - gapError - profileY;
 		} else {
 			profileH = footerY - gapFooter - profileY;
 		}
@@ -1053,14 +1531,14 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		double heroBlockTop = Math.floor((heroInnerH - 42.0) * 0.5);
 		self.statusDot.arrange(heroTextX, heroBlockTop + 8.0, 8.0, 8.0);
 
-		bool spinning = self.statusSpinner.isVisible();
+		bool spinning = self.statusSpinnerView.isVisible();
 		double titleX = heroTextX + 15.0;
 		double maxTitleW = heroTextW - 15.0 - (spinning ? 24.0 : 0.0);
 		if (maxTitleW < 40.0) { maxTitleW = 40.0; }
 		self.statusTitle.arrange(titleX, heroBlockTop, maxTitleW, 22.0);
 		double measuredTitleW = Math.ceil(self.statusTitle.fittingWidth());
 		if (measuredTitleW > maxTitleW) { measuredTitleW = maxTitleW; }
-		self.statusSpinner.arrange(titleX + measuredTitleW + 8.0, heroBlockTop + 4.0, 16.0, 16.0);
+		self.statusSpinnerView.arrange(titleX + measuredTitleW + 8.0, heroBlockTop + 3.0, 16.0, 16.0);
 		self.statusSubtitle.arrange(heroTextX, heroBlockTop + 24.0, heroTextW, 18.0);
 
 		// Arrange Profile Card & children
@@ -1073,7 +1551,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		if (self.profile.configured()) {
 			bool compact = profInnerH < 118.0;
 			double padY = compact ? 8.0 : 14.0;
-			double headerH = compact ? 22.0 : 24.0;
+			double headerH = 24.0;
 			double dividerGap = compact ? 4.0 : 8.0;
 			double dividerY = padY + headerH + dividerGap;
 			double rowsGap = compact ? 5.0 : 11.0;
@@ -1084,13 +1562,21 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			if (rowPitch > 26.0) { rowPitch = 26.0; }
 			if (rowPitch < rowH + 1.0) { rowPitch = rowH + 1.0; }
 
-			double changeW = Math.ceil(self.changeButton.fittingWidth());
-			if (changeW < 76.0) { changeW = 76.0; }
+			double changeLblFitW = Math.ceil(self.changeButtonLabel.fittingWidth());
+			double changeW = changeLblFitW + 34.0;
+			if (changeW < 84.0) { changeW = 84.0; }
 			if (changeW > 108.0) { changeW = 108.0; }
-			double changeH = compact ? 22.0 : 24.0;
-			self.changeButton.arrange(padX + usableW - changeW + 4.0, padY + Math.floor((headerH - changeH) * 0.5), changeW, changeH);
+			double changeH = 24.0;
+			double changeX = padX + usableW - changeW;
+			double changeY = padY + Math.floor((headerH - changeH) * 0.5);
+			self.changeButtonSurface.arrange(changeX, changeY, changeW, changeH);
+			double changeInnerW = changeW - 2.0;
+			double changeInnerH = changeH - 2.0;
+			self.changeButtonIcon.arrange(8.0, Math.floor((changeInnerH - 13.0) * 0.5), 13.0, 13.0);
+			self.changeButtonLabel.arrange(25.0, Math.floor((changeInnerH - 18.0) * 0.5), changeInnerW - 31.0, 18.0);
+			self.changeButton.arrange(changeX, changeY, changeW, changeH);
 
-			double nameW = usableW - changeW - 8.0;
+			double nameW = usableW - changeW - 10.0;
 			if (nameW < 60.0) { nameW = 60.0; }
 			self.profileNameLabel.arrange(padX, padY + Math.floor((headerH - 20.0) * 0.5), nameW, 20.0);
 			self.profileDivider.arrange(padX, dividerY, usableW, 1.0);
@@ -1119,26 +1605,37 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			double errInnerW = contentW - 2.0;
 			double errInnerH = errorH - 2.0;
 			double errPadX = 15.0;
-			double errPadY = 6.0;
+			double errPadY = 8.0;
 			double errUsableW = errInnerW - errPadX * 2.0;
 
-			double dismissW = 22.0;
-			double copyW = Math.ceil(self.copyErrorButton.fittingWidth());
-			if (copyW < 42.0) { copyW = 42.0; }
-			if (copyW > 68.0) { copyW = 68.0; }
-			double btnH = 20.0;
-			double dismissX = errPadX + errUsableW - dismissW + 4.0;
-			double copyX = dismissX - 4.0 - copyW;
-			double headlineW = copyX - errPadX - 6.0;
+			double btnH = 24.0;
+			double dismissW = 24.0;
+			double copyFitW = Math.ceil(self.copyButtonLabel.fittingWidth());
+			double copyW = copyFitW + 20.0;
+			if (copyW < 52.0) { copyW = 52.0; }
+			if (copyW > 72.0) { copyW = 72.0; }
+			double dismissX = errPadX + errUsableW - dismissW;
+			double copyX = dismissX - 6.0 - copyW;
+			double headlineW = copyX - errPadX - 8.0;
 			if (headlineW < 60.0) { headlineW = 60.0; }
 
-			self.errorHeadlineLabel.arrange(errPadX, errPadY + 1.0, headlineW, 18.0);
+			self.errorHeadlineLabel.arrange(errPadX, errPadY + Math.floor((btnH - 18.0) * 0.5), headlineW, 18.0);
+
+			self.copyButtonSurface.arrange(copyX, errPadY, copyW, btnH);
+			double copyInnerW = copyW - 2.0;
+			double copyInnerH = btnH - 2.0;
+			self.copyButtonLabel.arrange(4.0, Math.floor((copyInnerH - 18.0) * 0.5), copyInnerW - 8.0, 18.0);
 			self.copyErrorButton.arrange(copyX, errPadY, copyW, btnH);
+
+			self.dismissButtonSurface.arrange(dismissX, errPadY, dismissW, btnH);
+			double dismissInnerW = dismissW - 2.0;
+			double dismissInnerH = btnH - 2.0;
+			self.dismissButtonIcon.arrange(Math.floor((dismissInnerW - 12.0) * 0.5), Math.floor((dismissInnerH - 12.0) * 0.5), 12.0, 12.0);
 			self.dismissErrorButton.arrange(dismissX, errPadY, dismissW, btnH);
 
-			double causeY = errPadY + 21.0;
+			double causeY = errPadY + btnH + 4.0;
 			double causeH = errInnerH - causeY - 4.0;
-			if (causeH < 16.0) { causeH = 16.0; }
+			if (causeH < 40.0) { causeH = 40.0; }
 			self.errorCauseLabel.arrange(errPadX, causeY, errUsableW, causeH);
 		}
 	}

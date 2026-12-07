@@ -1,4 +1,5 @@
 import Library.Core.Bytes;
+import Library.Core.Collections.Vector;
 import Library.Core.Math;
 import Library.Media.Image;
 import Library.Media.Image.PNG;
@@ -10,15 +11,22 @@ import Library.UI.Canvas;
 enum ShieldTone {
 	SHIELD_TONE_DISCONNECTED,
 	SHIELD_TONE_CONNECTING,
-	SHIELD_TONE_CONNECTED
+	SHIELD_TONE_CONNECTED,
+	SHIELD_TONE_ERROR
 };
 
-// Rasterizes the WireGuard shield emblem at 2x resolution via Library.UI.Canvas
-// and caches crisp 2x PNG tray icons per tunnel state.
+// Rasterizes the WireGuard shield emblem, high-contrast 2x connecting spinner,
+// and crisp 2x secondary button glyphs via Library.UI.Canvas, plus caches 2x PNG tray icons.
 class ShieldIcons {
 	public Image disconnectedHero;
 	public Image connectingHero;
 	public Image connectedHero;
+	public Image errorHero;
+	public Vector<Image> spinnerFrames = [];
+	public Image folderEnabled;
+	public Image folderDisabled;
+	public Image xmarkNormal;
+	public Image xmarkHovered;
 	public string trayDisconnectedPath = "";
 	public string trayConnectingPath = "";
 	public string trayConnectedPath = "";
@@ -27,12 +35,27 @@ class ShieldIcons {
 		self.disconnectedHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_DISCONNECTED);
 		self.connectingHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_CONNECTING);
 		self.connectedHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_CONNECTED);
+		self.errorHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_ERROR);
+		for (int step = 0; step < 12; step++) {
+			self.spinnerFrames.push(ShieldIcons.renderSpinnerFrame(step));
+		}
+		self.folderEnabled = ShieldIcons.rasterizeFolderIcon(26, RGBA(232, 236, 244, 255));
+		self.folderDisabled = ShieldIcons.rasterizeFolderIcon(26, RGBA(104, 111, 124, 255));
+		self.xmarkNormal = ShieldIcons.rasterizeXMark(24, RGBA(255, 224, 222, 255));
+		self.xmarkHovered = ShieldIcons.rasterizeXMark(24, RGBA(255, 255, 255, 255));
 	}
 
 	public Image heroFor(ShieldTone tone) {
 		if (tone == SHIELD_TONE_CONNECTED) { return self.connectedHero; }
 		if (tone == SHIELD_TONE_CONNECTING) { return self.connectingHero; }
+		if (tone == SHIELD_TONE_ERROR) { return self.errorHero; }
 		return self.disconnectedHero;
+	}
+
+	public Image spinnerFrame(int step) {
+		int idx = step % 12;
+		if (idx < 0) { idx = idx + 12; }
+		return self.spinnerFrames.get(idx);
 	}
 
 	public string trayPathFor(ShieldTone tone) {
@@ -210,6 +233,10 @@ class ShieldIcons {
 			topColor = RGBA(255, 190, 79, 255);
 			bottomColor = RGBA(218, 138, 16, 255);
 			badgeCss = "width: 72px; height: 72px; padding: 10px; border-radius: 18px; background-color: #F5A62324; border-color: #F5A62366; align-items: center";
+		} else if (tone == SHIELD_TONE_ERROR) {
+			topColor = RGBA(232, 92, 84, 255);
+			bottomColor = RGBA(178, 52, 46, 255);
+			badgeCss = "width: 72px; height: 72px; padding: 10px; border-radius: 18px; background-color: #FF453A24; border-color: #FF453A66; align-items: center";
 		}
 		Image shield = ShieldIcons.rasterizeShield(52, topColor, bottomColor, false);
 		UITheme theme = UITheme.dark();
@@ -217,5 +244,140 @@ class ShieldIcons {
 		UIElement badge = UIElement.column("shield-badge").style(badgeCss).child(UIElement.image("shield-glyph", shield, "VPN status"));
 		UIFrame frame = UIRenderer(theme).render(badge, 72, 72);
 		return frame.ok() ? frame.image : shield;
+	}
+
+	private class double distToSegment(double px, double py, double ax, double ay, double bx, double by) {
+		double abx = bx - ax;
+		double aby = by - ay;
+		double lenSq = abx * abx + aby * aby;
+		double t = lenSq > 0.0 ? ((px - ax) * abx + (py - ay) * aby) / lenSq : 0.0;
+		if (t < 0.0) { t = 0.0; }
+		if (t > 1.0) { t = 1.0; }
+		double cx = ax + abx * t;
+		double cy = ay + aby * t;
+		return Math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
+	}
+
+	// Renders one frame of a crisp 2x Retina 12-spoke amber activity ring (32x32 = 16x16 @ 2x)
+	// composited onto the dark Hero Card via Library.UI.Canvas. Peak spoke contrast is >10:1.
+	class Image renderSpinnerFrame(int step) {
+		int size = 32;
+		Image raw = Image(size, size);
+		raw.fill(RGBA(0, 0, 0, 0));
+		double cx = 16.0;
+		double cy = 16.0;
+		double innerR = 7.4;
+		double outerR = 13.8;
+		double halfStroke = 1.65;
+		double pi = 3.141592653589793;
+		int activeStep = step % 12;
+		if (activeStep < 0) { activeStep = activeStep + 12; }
+
+		for (int py = 0; py < size; py++) {
+			for (int px = 0; px < size; px++) {
+				double sumA = 0.0;
+				double sumStrength = 0.0;
+				for (int sy = 0; sy < 4; sy++) {
+					double y = (double)py + ((double)sy + 0.5) * 0.25;
+					for (int sx = 0; sx < 4; sx++) {
+						double x = (double)px + ((double)sx + 0.5) * 0.25;
+						double bestStrength = 0.0;
+						for (int k = 0; k < 12; k++) {
+							double angle = ((double)k * (2.0 * pi) / 12.0) - (pi * 0.5);
+							double cosA = Math.cosDouble(angle);
+							double sinA = Math.sinDouble(angle);
+							double ax = cx + cosA * innerR;
+							double ay = cy + sinA * innerR;
+							double bx = cx + cosA * outerR;
+							double by = cy + sinA * outerR;
+							double d = ShieldIcons.distToSegment(x, y, ax, ay, bx, by);
+							if (d <= halfStroke) {
+								int age = (activeStep - k + 12) % 12;
+								double s = 1.0 - (double)age * (0.76 / 11.0);
+								if (s > bestStrength) { bestStrength = s; }
+							}
+						}
+						if (bestStrength > 0.0) {
+							sumA = sumA + 1.0;
+							sumStrength = sumStrength + bestStrength;
+						}
+					}
+				}
+				if (sumA > 0.0) {
+					double coverage = sumA / 16.0;
+					double strength = sumStrength / sumA;
+					int alpha = (int)Math.round(coverage * strength * 255.0);
+					// Luminous warm amber-gold (#FFCE62) for high contrast (>= 10:1) on #202329 Hero Card.
+					raw.setRGBA(px, py, 255, 206, 98, alpha);
+				}
+			}
+		}
+		UITheme theme = UITheme.dark();
+		theme.background = UIColor(32, 35, 41, 255);
+		UIElement imgNode = UIElement.image("spinner-ring", raw, "Connecting activity indicator").style("width: 32px; height: 32px;");
+		UIElement node = UIElement.column("connecting-spinner").style("width: 32px; height: 32px; padding: 0px; background-color: #202329FF; align-items: center").child(imgNode);
+		UIFrame frame = UIRenderer(theme).render(node, 32, 32);
+		return frame.ok() ? frame.image : raw;
+	}
+
+	// Crisp 2x Retina folder outline icon for the secondary Change... button capsule.
+	class Image rasterizeFolderIcon(int size, RGBA color) {
+		Image image = Image(size, size);
+		image.fill(RGBA(0, 0, 0, 0));
+		double scale = 26.0 / (double)size;
+		double stroke = 1.15;
+		for (int py = 0; py < size; py++) {
+			for (int px = 0; px < size; px++) {
+				double hits = 0.0;
+				for (int sy = 0; sy < 4; sy++) {
+					double y = ((double)py + ((double)sy + 0.5) * 0.25) * scale;
+					for (int sx = 0; sx < 4; sx++) {
+						double x = ((double)px + ((double)sx + 0.5) * 0.25) * scale;
+						bool on = false;
+						// Outer folder silhouette: tab at top-left, body across bottom
+						if (ShieldIcons.distToSegment(x, y, 3.0, 6.0, 10.0, 6.0) <= stroke) { on = true; }
+						else if (ShieldIcons.distToSegment(x, y, 10.0, 6.0, 12.2, 8.5) <= stroke) { on = true; }
+						else if (ShieldIcons.distToSegment(x, y, 12.2, 8.5, 23.0, 8.5) <= stroke) { on = true; }
+						else if (ShieldIcons.distToSegment(x, y, 23.0, 8.5, 23.0, 20.5) <= stroke) { on = true; }
+						else if (ShieldIcons.distToSegment(x, y, 23.0, 20.5, 3.0, 20.5) <= stroke) { on = true; }
+						else if (ShieldIcons.distToSegment(x, y, 3.0, 20.5, 3.0, 6.0) <= stroke) { on = true; }
+						else if (ShieldIcons.distToSegment(x, y, 3.0, 11.0, 23.0, 11.0) <= 0.9) { on = true; }
+						if (on) { hits = hits + 1.0; }
+					}
+				}
+				if (hits > 0.0) {
+					int alpha = (int)Math.round((hits / 16.0) * (double)color.alpha);
+					image.setRGBA(px, py, color.red, color.green, color.blue, alpha);
+				}
+			}
+		}
+		return image;
+	}
+
+	// Crisp 2x Retina rounded-cap xmark icon for the secondary Dismiss error capsule.
+	class Image rasterizeXMark(int size, RGBA color) {
+		Image image = Image(size, size);
+		image.fill(RGBA(0, 0, 0, 0));
+		double scale = 24.0 / (double)size;
+		double stroke = 1.4;
+		for (int py = 0; py < size; py++) {
+			for (int px = 0; px < size; px++) {
+				double hits = 0.0;
+				for (int sy = 0; sy < 4; sy++) {
+					double y = ((double)py + ((double)sy + 0.5) * 0.25) * scale;
+					for (int sx = 0; sx < 4; sx++) {
+						double x = ((double)px + ((double)sx + 0.5) * 0.25) * scale;
+						double d1 = ShieldIcons.distToSegment(x, y, 6.0, 6.0, 18.0, 18.0);
+						double d2 = ShieldIcons.distToSegment(x, y, 18.0, 6.0, 6.0, 18.0);
+						if (d1 <= stroke || d2 <= stroke) { hits = hits + 1.0; }
+					}
+				}
+				if (hits > 0.0) {
+					int alpha = (int)Math.round((hits / 16.0) * (double)color.alpha);
+					image.setRGBA(px, py, color.red, color.green, color.blue, alpha);
+				}
+			}
+		}
+		return image;
 	}
 }

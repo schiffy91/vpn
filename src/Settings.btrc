@@ -1,7 +1,9 @@
+import Library.Core.Collections.Vector;
 import Library.System.FileSystem;
 import Library.System.FileSystem.ApplicationDirectories;
 
-// What the app remembers: where the WireGuard file is. The file stays where its owner keeps it.
+// What the app remembers: the active WireGuard file and up to 5 recently used profiles.
+// Each .conf file stays where its owner keeps it; keys are never copied here.
 class Settings {
 	private string path;
 
@@ -22,11 +24,56 @@ class Settings {
 		return stored.get("file").asString();
 	}
 
+	// Up to 5 recently used .conf paths, most recent first.
+	public Vector<string> recentFiles() {
+		Vector<string> result = [];
+		if (!FileSystem.isFile(self.path)) { return result; }
+		JSONValue stored = Path.readJSON(self.path);
+		if (stored.isError() || !stored.isObject()) { return result; }
+		if (stored.has("recent") && stored.get("recent").isArray()) {
+			JSONValue recent = stored.get("recent");
+			for (int i = 0; i < recent.length && result.length < 5; i++) {
+				JSONValue entry = recent.at(i);
+				if (!entry.isString()) { continue; }
+				string item = entry.asString();
+				if (!item.isEmpty() && !result.contains(item)) { result.push(item); }
+			}
+			return result;
+		}
+		if (stored.has("file") && stored.get("file").isString()) {
+			string current = stored.get("file").asString();
+			if (!current.isEmpty()) { result.push(current); }
+		}
+		return result;
+	}
+
 	public void choose(string file) {
 		if (file.isEmpty()) { throw "No file was named"; }
+		string absPath = PathTools.absolute(file);
+		Vector<string> existing = self.recentFiles();
+		Vector<string> nextRecent = [absPath];
+		for item in existing {
+			if (item != absPath && nextRecent.length < 5) { nextRecent.push(item); }
+		}
+		self.writeConfig(absPath, nextRecent);
+	}
+
+	public void clearRecent() {
+		string current = self.file();
+		if (current.isEmpty() && !FileSystem.isFile(self.path)) { return; }
+		Vector<string> empty = [];
+		self.writeConfig(current, empty);
+	}
+
+	private void writeConfig(string activeFile, Vector<string> recent) {
 		FileSystem.mkdirp(PathTools.dirname(self.path), 0o700);
 		JSONValue stored = JSONValue.makeObject();
-		stored.set("file", JSONValue.makeString(PathTools.absolute(file)));
+		if (!activeFile.isEmpty()) { stored.set("file", JSONValue.makeString(activeFile)); }
+		JSONValue recentArr = JSONValue.makeArray();
+		for item in recent {
+			if (!item.isEmpty()) { recentArr.push(JSONValue.makeString(item)); }
+		}
+		stored.set("recent", recentArr);
 		if (!FileSystem.writeAtomic(self.path, stored.document() + "\n", 0o600)) { throw f"Cannot write {self.path}"; }
 	}
 }
