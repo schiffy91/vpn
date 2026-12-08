@@ -14,7 +14,7 @@
     in {
       packages = each (system:
         let programs = import ./nix/package.nix { pkgs = pkgsFor system; inherit inputs; };
-        in { inherit (programs) vpn icon entry; default = programs.vpn; });
+        in { inherit (programs) vpn killswitch icon entry; default = programs.vpn; });
 
       nixosModules.default = import ./nix/module.nix { inherit inputs; };
 

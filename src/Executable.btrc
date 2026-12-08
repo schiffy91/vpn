@@ -1,0 +1,67 @@
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Process;
+
+// Resolves companion executables (such as sibling `vpn` invoked by `vpn-tray`) relative to
+// the running binary or an explicit Nix-pinned path rather than relying on an unpinned `PATH` lookup.
+class VpnExecutable {
+	// Resolves the sibling `vpn` executable for `vpn-tray`.
+	// Priority:
+	// 1. Explicit `VPN_BIN` pin (e.g. Nix wrapper store path), if absolute and present.
+	// 2. Sibling `vpn` in the same directory as the running executable (Linux `/proc/self/exe`,
+	//    or `selfHint` / `Platform.programName()` resolved to an absolute path).
+	// 3. Absolute `PATH` resolution as last resort (never returns bare `"vpn"`).
+	class string resolveSiblingVpn(string selfHint = "", string pinnedOverride = "") {
+		string pinned = !pinnedOverride.isEmpty() ? pinnedOverride : Environment.get("VPN_BIN", "");
+		if (!pinned.isEmpty() && PathTools.isAbsolute(pinned) && FileSystem.isFile(pinned)) {
+			return PathTools.absolute(pinned);
+		}
+		string selfPath = VpnExecutable.resolveSelfExecutable(selfHint);
+		if (!selfPath.isEmpty()) {
+			string sibling = PathTools.join(PathTools.dirname(selfPath), "vpn");
+			if (FileSystem.isFile(sibling)) {
+				return PathTools.absolute(sibling);
+			}
+		}
+		string? onPath = Process.findExecutable("vpn");
+		if (onPath != null && !onPath.isEmpty() && PathTools.isAbsolute(onPath) && FileSystem.isFile(onPath)) {
+			return PathTools.absolute(onPath);
+		}
+		throw "Cannot locate sibling vpn executable next to vpn-tray";
+	}
+
+	class string resolveSelfExecutable(string selfHint = "") {
+		if (!selfHint.isEmpty()) {
+			if (selfHint.contains("/")) {
+				return PathTools.absolute(selfHint);
+			}
+			string? foundHint = Process.findExecutable(selfHint);
+			if (foundHint != null && !foundHint.isEmpty()) {
+				return PathTools.absolute(foundHint);
+			}
+		}
+		if (Platform.isLinux()) {
+			string procExe = FileSystem.realPath("/proc/self/exe");
+			if (!procExe.isEmpty() && PathTools.isAbsolute(procExe)) {
+				return procExe;
+			}
+		}
+		string prog = Platform.programName();
+		if (prog.isEmpty()) { return ""; }
+		if (prog.contains("/")) {
+			return PathTools.absolute(prog);
+		}
+		string? resolved = Process.findExecutable(prog);
+		if (resolved != null && !resolved.isEmpty()) {
+			return PathTools.absolute(resolved);
+		}
+		return "";
+	}
+
+	// Formats a shell-safe command invoking the resolved sibling `vpn` binary.
+	class string trayCommand(string vpnBinaryPath, string subcommand = "") {
+		string quoted = ShellWords.quote(vpnBinaryPath);
+		if (subcommand.isEmpty()) { return quoted; }
+		return f"{quoted} {ShellWords.quote(subcommand)}";
+	}
+}

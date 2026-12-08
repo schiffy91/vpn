@@ -215,6 +215,8 @@ class WireGuardProfile {
 			headline = "Configuration file missing";
 		} else if (cause.toLower().startsWith("choose a wireguard file")) {
 			headline = "No configuration selected";
+		} else if (cause.toLower().startsWith("kill switch ")) {
+			headline = "Kill Switch unavailable";
 		} else if (cause.toLower().startsWith("cannot write ")) {
 			headline = "Permission error";
 		}

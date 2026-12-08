@@ -1,10 +1,12 @@
 import Library.Core.Collections.Vector;
 import Library.Core.Math;
+import Library.Core.Time.DateTime;
 import Library.Core.Time.Timer;
 import Library.Interop.Callback;
 import Library.Media.Image;
 import Library.Media.Image.PNG;
 import Library.System.FileSystem;
+import Library.System.Platform;
 import Library.System.Terminal.Console;
 import Library.Testing;
 import Library.Testing.QA;
@@ -17,6 +19,7 @@ import Library.UI.Native.Tray;
 import Library.UI.Native.UIMonkey;
 
 import vpn.Icon;
+import vpn.KillSwitch;
 import vpn.Profile;
 import vpn.Settings;
 import vpn.Tunnel;
@@ -53,9 +56,13 @@ class QaControlledTunnel implements ITunnel {
 
 	public void setFailNext(bool fail) { self._failNext.store(fail, MemoryOrder.RELEASE); }
 
+	public void forceState(int raw) { self._state.store(raw, MemoryOrder.RELEASE); }
+
 	public int connectCount() { return self._connectCount.load(MemoryOrder.ACQUIRE); }
 
 	public int disconnectCount() { return self._disconnectCount.load(MemoryOrder.ACQUIRE); }
+
+	public string interfaceName() { return Platform.isMacOS() ? "utun3" : "vpn"; }
 
 	public TunnelState state() {
 		int raw = self._state.load(MemoryOrder.ACQUIRE);
@@ -87,17 +94,86 @@ class QaControlledTunnel implements ITunnel {
 	}
 }
 
+// Thread-safe controllable IKillSwitch for deterministic verification of BOTH
+// privileged/verified firewall enforcement and unprivileged helper-required honesty.
+class QaControlledKillSwitch implements IKillSwitch {
+	private Atomic<bool> _helperAvailable;
+	private Atomic<bool> _armed;
+	private Atomic<bool> _failVerify;
+	private Atomic<int> _enableCount;
+	private Atomic<int> _disableCount;
+
+	public QaControlledKillSwitch(bool helperAvailable = true) {
+		self._helperAvailable.init(helperAvailable);
+		self._armed.init(false);
+		self._failVerify.init(false);
+		self._enableCount.init(0);
+		self._disableCount.init(0);
+	}
+
+	public void setHelperAvailable(bool available) {
+		self._helperAvailable.store(available, MemoryOrder.RELEASE);
+		if (!available) { self._armed.store(false, MemoryOrder.RELEASE); }
+	}
+
+	public void setFailVerify(bool fail) { self._failVerify.store(fail, MemoryOrder.RELEASE); }
+
+	public int enableCount() { return self._enableCount.load(MemoryOrder.ACQUIRE); }
+
+	public int disableCount() { return self._disableCount.load(MemoryOrder.ACQUIRE); }
+
+	private string backendName() { return Platform.isMacOS() ? "pf" : "nftables"; }
+
+	public KillSwitchStatus status() {
+		string backend = self.backendName();
+		if (!self._helperAvailable.load(MemoryOrder.ACQUIRE)) {
+			return KillSwitchStatus.helperRequired(backend, f"Kill Switch requires a privileged {backend} helper (/dev/pf permission denied).");
+		}
+		if (self._failVerify.load(MemoryOrder.ACQUIRE)) {
+			return KillSwitchStatus.failed(backend, true, f"Kill Switch verification failed for {backend} ruleset.");
+		}
+		if (self._armed.load(MemoryOrder.ACQUIRE)) {
+			return KillSwitchStatus.armed(backend, f"Active via {backend} firewall");
+		}
+		return KillSwitchStatus.off(backend, true, "Kill Switch is off");
+	}
+
+	public KillSwitchStatus enable(KillSwitchRuleSpec spec) {
+		spec.validate();
+		self._enableCount.fetchAdd(1, MemoryOrder.ACQ_REL);
+		string backend = self.backendName();
+		if (!self._helperAvailable.load(MemoryOrder.ACQUIRE)) {
+			self._armed.store(false, MemoryOrder.RELEASE);
+			throw f"Kill Switch requires root or a privileged {backend} helper (/dev/pf permission denied).";
+		}
+		if (self._failVerify.load(MemoryOrder.ACQUIRE)) {
+			self._armed.store(false, MemoryOrder.RELEASE);
+			throw f"Kill Switch verification failed for {backend} ruleset.";
+		}
+		self._armed.store(true, MemoryOrder.RELEASE);
+		return self.status();
+	}
+
+	public KillSwitchStatus disable() {
+		self._disableCount.fetchAdd(1, MemoryOrder.ACQ_REL);
+		self._armed.store(false, MemoryOrder.RELEASE);
+		return self.status();
+	}
+}
+
 class VpnQaDriver {
 	public VpnWindow win;
 	public QaControlledTunnel tunnel;
+	public QaControlledKillSwitch killSwitch;
 	public IApplicationHostAttachment attachment;
 	public UIGestureDriver gesture;
 	public Vector<string> serverPaths;
 	public int serverCursor = 0;
 
-	public VpnQaDriver(VpnWindow win, QaControlledTunnel tunnel, IApplicationHostAttachment attachment, Vector<string> serverPaths) {
+	public VpnQaDriver(VpnWindow win, QaControlledTunnel tunnel, QaControlledKillSwitch killSwitch, IApplicationHostAttachment attachment, Vector<string> serverPaths) {
 		self.win = win;
 		self.tunnel = tunnel;
+		self.killSwitch = killSwitch;
 		self.attachment = attachment;
 		self.gesture = UIGestureDriver(400.0, 316.0, 20261208ULL);
 		self.serverPaths = serverPaths;
@@ -217,11 +293,89 @@ void savePngCapture(string path, Image img) {
 	FileSystem.writeAtomicBytes(path, encoded, 0o644);
 }
 
+void verifySecurityAndUxContracts(Settings settings, QaControlledTunnel tunnel, IApplicationHostAttachment attachment) {
+	// 1. Platform shortcut tooltip labels
+	Expect.strEq(VpnWindow.shortcutText("O", true), "Cmd+O", "Apple shortcut uses Cmd+");
+	Expect.strEq(VpnWindow.shortcutText("O", false), "Ctrl+O", "Non-Apple shortcut uses Ctrl+");
+	Expect.strEq(VpnWindow.shortcutText(",", false), "Ctrl+,", "Non-Apple settings shortcut uses Ctrl+,");
+	Expect.strEq(VpnWindow.confirmKeyText(true), "Return", "Apple confirm key label");
+	Expect.strEq(VpnWindow.confirmKeyText(false), "Enter", "Non-Apple confirm key label");
+
+	// 2. Honest Kill Switch UI when OS helper/privileges are unavailable (MUST NEVER display armed or ON)
+	var unprivScope = CallbackScope();
+	var unprivKs = QaControlledKillSwitch(false);
+	settings.setKillSwitch(true); // Simulate persisted preference without active OS rules!
+	var unprivWin = VpnWindow(settings, tunnel, unprivScope, unprivKs);
+	try {
+		unprivWin.open();
+		Expect.isFalse(unprivWin.isKillSwitchEnabled(), "unprivileged window never reports Kill Switch enabled");
+		Expect.isFalse(unprivWin.statusSubtitleText().toLower().contains("armed"), "unprivileged disconnected subtitle never says armed");
+		Expect.contains(unprivWin.statusSubtitleText(), "Helper Required (Off)", "unprivileged subtitle reports Helper Required (Off)");
+
+		unprivWin.openSettings();
+		Expect.strEq(unprivWin.killSwitchToggleText(), "OFF", "unprivileged settings toggle never shows ON");
+		Expect.contains(unprivWin.killSwitchSubtitleText(), "Helper Required (Off)", "unprivileged settings shows Helper Required (Off)");
+		FileSystem.mkdirp("build/screenshots", 0o755);
+		Vector<GUICaptureLayer> unprivLayers = [];
+		savePngCapture("build/screenshots/vpn-killswitch-helper-required.png", GUI.capture(unprivWin.rootView(), unprivLayers));
+
+		// Toggling ON without privileges must surface exact error and remain OFF/unarmed
+		unprivWin.setKillSwitch(true);
+		long long deadline = MonotonicClock.milliseconds() + 2000LL;
+		while (unprivWin.isWorkPending() && MonotonicClock.milliseconds() < deadline) {
+			attachment.serviceTurn();
+			Timer.sleepMillis(1);
+		}
+		attachment.serviceTurn();
+		Expect.isFalse(unprivWin.isKillSwitchEnabled(), "failed Kill Switch enable stays OFF");
+		Expect.isTrue(unprivWin.isErrorVisible(), "failed Kill Switch enable surfaces exact error in banner");
+		Expect.strEq(unprivWin.killSwitchToggleText(), "OFF", "toggle stays OFF after privilege failure");
+		Expect.isFalse(unprivWin.statusSubtitleText().toLower().contains("armed"), "subtitle never says armed after privilege failure");
+	} finally {
+		unprivWin.close();
+		if (unprivWin.nativeWindow().isOpen()) { unprivWin.nativeWindow().close(); }
+		unprivScope.cancel();
+		settings.setKillSwitch(false);
+	}
+
+	// 3. Persisted wall-clock uptime survives window close & reopen (does NOT reset to 00:00:00)
+	var uptimeScope = CallbackScope();
+	var uptimeKs = QaControlledKillSwitch(true);
+	long long startedAgo = DateTime.nowUtc().toUnix() - 125LL;
+	settings.setConnectedSince(startedAgo);
+	tunnel.forceState(2); // TUNNEL_UP
+	var uptimeWin = VpnWindow(settings, tunnel, uptimeScope, uptimeKs);
+	try {
+		uptimeWin.open();
+		Expect.isTrue(uptimeWin.phase() == VPN_UI_CONNECTED, "reopened window observes existing active tunnel");
+		string subtitle = uptimeWin.statusSubtitleText();
+		Expect.isTrue(subtitle.startsWith("Protected · 00:02:"), f"reopened window preserves persisted wall-clock uptime (got '{subtitle}')");
+		Expect.isFalse(subtitle == "Protected · 00:00:00", "reopened window never resets uptime to 00:00:00");
+
+		// 4. Escape while Connected (no popovers/errors open) MUST NOT quit or drop VPN!
+		var gesture = UIGestureDriver(400.0, 316.0, 20261208ULL);
+		gesture.pressEscape(uptimeWin);
+		Expect.isTrue(uptimeWin.nativeWindow().isOpen(), "Escape while Connected never quits/closes window");
+		Expect.isTrue(uptimeWin.phase() == VPN_UI_CONNECTED, "Escape while Connected never drops active VPN tunnel");
+	} finally {
+		uptimeWin.close();
+		if (uptimeWin.nativeWindow().isOpen()) { uptimeWin.nativeWindow().close(); }
+		uptimeScope.cancel();
+		tunnel.forceState(0);
+		settings.clearConnectedSince();
+	}
+	Console.log("SECURITY/UX: verified honest unprivileged Kill Switch UI, persisted wall-clock uptime on reopen, Escape-while-connected safety, and dynamic Cmd/Ctrl shortcuts");
+}
+
 void verifyVisualAmberSpinnerAndStates(VpnQaDriver driver) {
 	FileSystem.mkdirp("build/screenshots", 0o755);
 	Vector<GUICaptureLayer> layers = [];
 	var win = driver.win;
 	double w = win.nativeWindow().contentWidth();
+
+	// Verify icon backingScale matches live window backingScale
+	double expectedScale = ShieldIcons.normalizeScale(win.nativeWindow().state().backingScale);
+	Expect.isTrue(Math.absDouble(win.iconBackingScale() - expectedScale) < 0.05, "icons dynamically match window.state().backingScale");
 
 	// 1. Disconnected baseline capture: dark root background, zero spinner amber pixels.
 	Image disconnImg = GUI.capture(win.rootView(), layers);
@@ -261,22 +415,27 @@ void verifyVisualAmberSpinnerAndStates(VpnQaDriver driver) {
 	driver.gesture.pressEscape(win);
 	Expect.isFalse(win.isServerPickerOpen(), "Escape dismisses server picker popover");
 
-	// 5. Settings Popover + Kill Switch visual capture & Escape dismissal.
+	// 5. Verified Kill Switch ON in Settings Popover + visual capture + Escape dismissal.
 	win.openSettings();
 	Expect.isTrue(win.isSettingsOpen(), "settings popover opens");
 	win.setKillSwitch(true);
 	driver.drainPendingWork();
-	Expect.isTrue(win.isKillSwitchEnabled(), "kill switch turns on");
+	Expect.isTrue(win.isKillSwitchEnabled(), "verified kill switch reports armed");
+	Expect.strEq(win.killSwitchToggleText(), "ON", "verified kill switch shows ON");
 	Image settingsImg = GUI.capture(win.rootView(), layers);
 	savePngCapture("build/screenshots/vpn-settings-killswitch.png", settingsImg);
 	driver.gesture.pressEscape(win);
 	Expect.isFalse(win.isSettingsOpen(), "Escape dismisses settings popover");
 
-	// Reset Kill Switch OFF and disconnect cleanly, then verify ErrorState expansion & restoration.
-	win.setKillSwitch(false);
-	driver.drainPendingWork();
+	// Disconnect while verified Kill Switch is armed -> subtitle honestly displays "Ready · Kill Switch armed"
 	win.disconnect();
 	driver.drainPendingWork();
+	Expect.contains(win.statusSubtitleText(), "Kill Switch armed", "disconnected UI shows 'Kill Switch armed' when rule verification succeeds");
+
+	// Reset Kill Switch OFF, then verify ErrorState expansion & restoration.
+	win.setKillSwitch(false);
+	driver.drainPendingWork();
+	Expect.isFalse(win.isKillSwitchEnabled(), "kill switch turns off cleanly");
 	double heightBeforeError = win.nativeWindow().contentHeight();
 	driver.tunnel.setFailNext(true);
 	win.connect();
@@ -342,22 +501,33 @@ int main() {
 		var host = QaAppHost();
 		var attachment = GUI.attachHost(host, hostScope);
 		var tunnel = QaControlledTunnel();
-		var win = VpnWindow(settings, tunnel, winScope);
+
+		// Phase 0: Security & UX contracts (unprivileged Kill Switch honesty, persisted uptime, Escape safety, shortcuts)
+		verifySecurityAndUxContracts(settings, tunnel, attachment);
+
+		var killSwitch = QaControlledKillSwitch(true);
+		var win = VpnWindow(settings, tunnel, winScope, killSwitch);
 		openedWin = win;
 		win.open();
 
-		var driver = VpnQaDriver(win, tunnel, attachment, servers);
+		var driver = VpnQaDriver(win, tunnel, killSwitch, attachment, servers);
 
 		// Phase A: Visual & pixel verification of dark window + native amber IProgressIndicator + popovers + error expansion.
 		verifyVisualAmberSpinnerAndStates(driver);
 
 		// Phase B: Declarative QASuite covering all 9 VPN states, 100% edges, invariants,
 		// 5x CommuterConnectAndSwitch journey, 200-step seeded monkey, 60-step live resize, and 1.5s idle CPU.
-		var wdProbe = UIWatchdogProbe(25.0, true);
+		bool sanitizerMode = Environment.get("BTRC_QA_SANITIZER", "") == "1";
+		double stallBudgetMs = sanitizerMode ? 150.0 : 25.0;
+		double p95BudgetMs = sanitizerMode ? 60.0 : 16.0;
+		double frameP95BudgetMs = sanitizerMode ? 32.0 : 8.0;
+		double minFpsBudget = sanitizerMode ? 20.0 : 60.0;
+		double rssBudgetMb = sanitizerMode ? 256.0 : 24.0;
+		var wdProbe = UIWatchdogProbe(stallBudgetMs, true);
 		wdProbeOpt = wdProbe;
 		var resizeSweep = UIWindowResizeSweep(win.nativeWindow(), 60, 360.0, 560.0, 296.0, 440.0);
 
-		var budget = QABudget().maxStallMs(25.0).maxP95Ms(16.0).maxViewSwitchMs(16.0).minSustainedFps(60.0).maxFrameP95Ms(8.0).maxIdleCpuPct(5.0).maxRssGrowthMb(24.0).maxExceptions(0).maxWatchdogTrips(0).requireFullEdgeCoverage(true);
+		var budget = QABudget().maxStallMs(stallBudgetMs).maxP95Ms(p95BudgetMs).maxViewSwitchMs(p95BudgetMs).minSustainedFps(minFpsBudget).maxFrameP95Ms(frameP95BudgetMs).maxIdleCpuPct(5.0).maxRssGrowthMb(rssBudgetMb).maxExceptions(0).maxWatchdogTrips(0).requireFullEdgeCoverage(true);
 
 		var report = QASuite("VpnQA")
 			.budget(budget)
@@ -452,6 +622,10 @@ int main() {
 			.transition("SettingsOpen", "Disconnected", "close_settings_escape", () => {
 					driver.gesture.pressEscape(win);
 				}, QA_ACTION_VIEW_SWITCH, 3)
+		// Escape while Connected stays safely Connected (never quits!)
+			.transition("Connected", "Connected", "escape_while_connected_noop", () => {
+					driver.gesture.pressEscape(win);
+				}, QA_ACTION_INTERACTION, 2)
 		// Global pointer hover / status check self-loop valid in every state
 			.transition("*", "*", "hover_pointer_burst", () => {
 					var mods = AppKeyModifiers(false, false, false, false);
@@ -470,6 +644,7 @@ int main() {
 				})
 			.invariant("status_badge_and_color_match_state", () => badgeAndColorMatchState(win))
 			.invariant("popovers_mutually_exclusive", () => !(win.isServerPickerOpen() && win.isSettingsOpen()))
+			.invariant("kill_switch_ui_matches_verified_state", () => win.isKillSwitchEnabled() == win.killSwitchState().isArmed())
 			.invariant("no_secret_key_in_ui", () => !win.activeProfileName().contains(canarySecret) && !win.statusTitleText().contains(canarySecret) && !win.primaryButtonTitle().contains(canarySecret))
 		// Realistic 5x CommuterConnectAndSwitch user journey for leak & workflow verification
 			.journey("CommuterConnectAndSwitch", [
@@ -477,6 +652,7 @@ int main() {
 			"pick_server_disconnected",
 			"connect",
 			"complete_connect",
+			"escape_while_connected_noop",
 			"enable_kill_switch",
 			"switch_server_kill_switch",
 			"complete_reconnect",
@@ -512,7 +688,7 @@ int main() {
 
 		// Phase C: Standalone UIMonkeyRunner 60-step live resize sweep verification.
 		var monkeyRunner = UIMonkeyRunner(20261208ULL, win.nativeWindow());
-		var monkeyBudget = UIMonkeyBudget(25.0, 16.0, 16.0, 60.0, 8.0, 0, 0);
+		var monkeyBudget = UIMonkeyBudget(stallBudgetMs, p95BudgetMs, p95BudgetMs, minFpsBudget, frameP95BudgetMs, 0, 0);
 		var monkeyReport = UIMonkeyReport(20261208ULL);
 		monkeyRunner.benchmarkResizeSweep(monkeyReport, monkeyBudget, win.nativeWindow(), 60);
 
@@ -530,10 +706,11 @@ int main() {
 		Expect.intEq(report.monkeySteps, 200, "200 seeded monkey steps executed");
 		Expect.intEq(report.benchmarkFrames, 60, "60-step live resize loop executed");
 		Expect.isTrue(report.idleChecked && report.idleCpuPct < 5.0, "1.5s idle CPU below 5%");
-		Expect.isTrue(report.rssGrowthMb < 24.0, "RSS growth below 24 MiB across 5x journey + 200 monkey steps");
+		Expect.isTrue(report.rssGrowthMb < rssBudgetMb, "RSS growth within budget across 5x journey + 200 monkey steps");
 		Expect.isTrue(tunnel.connectCount() >= 10 && tunnel.disconnectCount() >= 5, "real background tunnel actions executed");
+		Expect.isTrue(killSwitch.enableCount() >= 5 && killSwitch.disableCount() >= 2, "real background kill switch actions executed");
 
-		Console.log("PASS: VPN QASuite + UIMonkey + native amber spinner visual verification all green");
+		Console.log("PASS: VPN QASuite + UIMonkey + Security/UX contracts + native amber spinner visual verification all green");
 		return 0;
 	} finally {
 		if (wdProbeOpt != null) { wdProbeOpt.restore(); }

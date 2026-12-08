@@ -4,7 +4,9 @@ manifest-version = 1
 name = "vpn"
 exports = [
 	"Clipboard",
+	"Executable",
 	"Icon",
+	"KillSwitch",
 	"Profile",
 	"Settings",
 	"Tunnel",

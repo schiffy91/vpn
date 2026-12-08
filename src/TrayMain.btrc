@@ -3,13 +3,15 @@ import Library.System.Terminal.Console;
 import Library.UI.Native.Tray;
 import Library.UI.Native.Tray.TrayModel;
 
+import ./Executable.btrc;
 import ./Icon.btrc;
 import ./Profile.btrc;
 import ./Settings.btrc;
 import ./Tunnel.btrc;
 
 // Companion menu bar / system tray status item for VPN.
-// Uses SystemTray.isAvailable() for portable headless/mobile degradation without #if guards.
+// Uses SystemTray.isAvailable() for portable headless/mobile degradation without #if guards,
+// and resolves the sibling `vpn` binary relative to the running executable (never unpinned PATH).
 class VpnTrayStatus {
 	private Settings settings;
 	private ITunnel tunnel;
@@ -45,7 +47,10 @@ class VpnTrayStatus {
 			return false;
 		}
 		try {
-			var statusTray = SystemTray("VPN").tip("VPN: Not connected").item("Toggle VPN", "vpn toggle").item("Open VPN", "vpn").item("Quit", TraySignal.quit());
+			string vpnBin = VpnExecutable.resolveSiblingVpn();
+			string toggleCmd = VpnExecutable.trayCommand(vpnBin, "toggle");
+			string openCmd = VpnExecutable.trayCommand(vpnBin);
+			var statusTray = SystemTray("VPN").tip("VPN: Not connected").item("Toggle VPN", toggleCmd).item("Open VPN", openCmd).item("Quit", TraySignal.quit());
 			string initialIcon = self.icons.trayPathFor(SHIELD_TONE_DISCONNECTED);
 			if (!initialIcon.isEmpty()) { statusTray.icon(initialIcon); }
 			statusTray.show();

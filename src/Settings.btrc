@@ -1,4 +1,5 @@
 import Library.Core.Collections.Vector;
+import Library.Core.Math;
 import Library.System.FileSystem;
 import Library.System.FileSystem.ApplicationDirectories;
 
@@ -7,16 +8,19 @@ class SettingsSnapshot {
 	public string file;
 	public Vector<string> recentFiles;
 	public bool killSwitch;
+	public long long connectedSinceEpoch;
 
-	public SettingsSnapshot(string file, Vector<string> recentFiles, bool killSwitch) {
+	public SettingsSnapshot(string file, Vector<string> recentFiles, bool killSwitch, long long connectedSinceEpoch = 0LL) {
 		self.file = file;
 		self.recentFiles = recentFiles;
 		self.killSwitch = killSwitch;
+		self.connectedSinceEpoch = connectedSinceEpoch;
 	}
 }
 
 // What the app remembers: the active WireGuard file, up to 5 recently used profiles,
-// and the Kill Switch preference. Each .conf file stays where its owner keeps it; keys are never copied here.
+// the Kill Switch preference, and the wall-clock connection start timestamp (UTC Unix seconds).
+// Each .conf file stays where its owner keeps it; keys are never copied here.
 class Settings {
 	private string path;
 
@@ -30,12 +34,12 @@ class Settings {
 
 	public string location() { return self.path; }
 
-	// Reads file, recentFiles, and killSwitch from config.json in one pass.
+	// Reads file, recentFiles, killSwitch, and connectedSinceEpoch from config.json in one pass.
 	public SettingsSnapshot load() {
 		Vector<string> recent = [];
-		if (!FileSystem.isFile(self.path)) { return SettingsSnapshot("", recent, false); }
+		if (!FileSystem.isFile(self.path)) { return SettingsSnapshot("", recent, false, 0LL); }
 		JSONValue stored = Path.readJSON(self.path);
-		if (stored.isError() || !stored.isObject()) { return SettingsSnapshot("", recent, false); }
+		if (stored.isError() || !stored.isObject()) { return SettingsSnapshot("", recent, false, 0LL); }
 		string active = "";
 		if (stored.has("file") && stored.get("file").isString()) {
 			active = stored.get("file").asString();
@@ -55,7 +59,12 @@ class Settings {
 		if (stored.has("killSwitch") && stored.get("killSwitch").isBool()) {
 			ks = stored.get("killSwitch").asBool();
 		}
-		return SettingsSnapshot(active, recent, ks);
+		long long connectedSince = 0LL;
+		if (stored.has("connectedSince") && stored.get("connectedSince").isNumber()) {
+			double rawTs = stored.get("connectedSince").asFloat();
+			if (rawTs > 0.0) { connectedSince = (long long)Math.floorDouble(rawTs); }
+		}
+		return SettingsSnapshot(active, recent, ks, connectedSince);
 	}
 
 	public string file() { return self.load().file; }
@@ -65,6 +74,8 @@ class Settings {
 
 	public bool killSwitch() { return self.load().killSwitch; }
 
+	public long long connectedSince() { return self.load().connectedSinceEpoch; }
+
 	public void choose(string file) {
 		if (file.isEmpty()) { throw "No file was named"; }
 		string absPath = PathTools.absolute(file);
@@ -73,22 +84,51 @@ class Settings {
 		for item in current.recentFiles {
 			if (item != absPath && nextRecent.length < 5) { nextRecent.push(item); }
 		}
-		self.writeConfig(absPath, nextRecent, current.killSwitch);
+		self.writeConfig(absPath, nextRecent, current.killSwitch, current.connectedSinceEpoch);
 	}
 
 	public void clearRecent() {
 		SettingsSnapshot current = self.load();
-		if (current.file.isEmpty() && !current.killSwitch && !FileSystem.isFile(self.path)) { return; }
+		if (current.file.isEmpty() && !current.killSwitch && current.connectedSinceEpoch <= 0LL && !FileSystem.isFile(self.path)) { return; }
 		Vector<string> empty = [];
-		self.writeConfig(current.file, empty, current.killSwitch);
+		self.writeConfig(current.file, empty, current.killSwitch, current.connectedSinceEpoch);
 	}
 
 	public void setKillSwitch(bool enabled) {
 		SettingsSnapshot current = self.load();
-		self.writeConfig(current.file, current.recentFiles, enabled);
+		self.writeConfig(current.file, current.recentFiles, enabled, current.connectedSinceEpoch);
 	}
 
-	private void writeConfig(string activeFile, Vector<string> recent, bool killSwitchEnabled) {
+	public void setConnectedSince(long long epochSeconds) {
+		long long safe = epochSeconds > 0LL ? epochSeconds : 0LL;
+		SettingsSnapshot current = self.load();
+		if (current.connectedSinceEpoch == safe && FileSystem.isFile(self.path)) { return; }
+		self.writeConfig(current.file, current.recentFiles, current.killSwitch, safe);
+	}
+
+	public void chooseAndMarkConnected(string file, long long epochSeconds) {
+		long long safe = epochSeconds > 0LL ? epochSeconds : 0LL;
+		SettingsSnapshot current = self.load();
+		if (file.isEmpty()) {
+			if (current.connectedSinceEpoch == safe && FileSystem.isFile(self.path)) { return; }
+			self.writeConfig(current.file, current.recentFiles, current.killSwitch, safe);
+			return;
+		}
+		string absPath = PathTools.absolute(file);
+		Vector<string> nextRecent = [absPath];
+		for item in current.recentFiles {
+			if (item != absPath && nextRecent.length < 5) { nextRecent.push(item); }
+		}
+		self.writeConfig(absPath, nextRecent, current.killSwitch, safe);
+	}
+
+	public void clearConnectedSince() {
+		SettingsSnapshot current = self.load();
+		if (current.connectedSinceEpoch <= 0LL) { return; }
+		self.writeConfig(current.file, current.recentFiles, current.killSwitch, 0LL);
+	}
+
+	private void writeConfig(string activeFile, Vector<string> recent, bool killSwitchEnabled, long long connectedSinceEpoch) {
 		FileSystem.mkdirp(PathTools.dirname(self.path), 0o700);
 		JSONValue stored = JSONValue.makeObject();
 		if (!activeFile.isEmpty()) { stored.set("file", JSONValue.makeString(activeFile)); }
@@ -98,6 +138,9 @@ class Settings {
 		}
 		stored.set("recent", recentArr);
 		stored.set("killSwitch", JSONValue.makeBool(killSwitchEnabled));
+		if (connectedSinceEpoch > 0LL) {
+			stored.set("connectedSince", JSONValue.makeIntegral((double)connectedSinceEpoch));
+		}
 		if (!FileSystem.writeAtomic(self.path, stored.document() + "\n", 0o600)) { throw f"Cannot write {self.path}"; }
 	}
 }

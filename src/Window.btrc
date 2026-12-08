@@ -1,6 +1,7 @@
 import Library.Core.Collections.Vector;
 import Library.Core.Math;
 import Library.Core.Text.Strings;
+import Library.Core.Time.DateTime;
 import Library.Core.Time.Timer;
 import Library.Interop.Callback;
 import Library.Media.Image;
@@ -25,6 +26,7 @@ import Library.UI.Native.Popover;
 
 import ./Clipboard.btrc;
 import ./Icon.btrc;
+import ./KillSwitch.btrc;
 import ./Profile.btrc;
 import ./Settings.btrc;
 import ./Tunnel.btrc;
@@ -73,29 +75,41 @@ enum VpnMenuAction {
 	VPN_MENU_RECENT_EMPTY = 311
 };
 
-// Off-UI-thread tunnel / settings / profile-parsing job executed via GUI.dispatchBackground.
+// Off-UI-thread tunnel / settings / kill-switch / profile-parsing job executed via GUI.dispatchBackground.
 class VpnTunnelWork implements IBackgroundWork {
 	public VpnWorkKind kind;
 	public long long generation;
 	public Settings settings;
 	public ITunnel tunnel;
+	public IKillSwitch killSwitch;
 	public string requestedFile;
 	public bool requestedKillSwitch;
 	public string file = "";
 	public Vector<string> recentFiles = [];
-	public bool killSwitch = false;
+	public bool killSwitchDesired = false;
+	public KillSwitchStatus killSwitchStatus = KillSwitchStatus.off("unknown", false);
+	public long long connectedSinceEpoch = 0LL;
 	public WireGuardProfile profile = WireGuardProfile.empty();
 	public TunnelState state = TUNNEL_DOWN;
 	public string problem = "";
 	public bool hasProblem = false;
 
-	public VpnTunnelWork(VpnWorkKind kind, long long generation, Settings settings, ITunnel tunnel, string requestedFile = "", bool requestedKillSwitch = false) {
+	public VpnTunnelWork(VpnWorkKind kind, long long generation, Settings settings, ITunnel tunnel, IKillSwitch killSwitch, string requestedFile = "", bool requestedKillSwitch = false) {
 		self.kind = kind;
 		self.generation = generation;
 		self.settings = settings;
 		self.tunnel = tunnel;
+		self.killSwitch = killSwitch;
 		self.requestedFile = requestedFile;
 		self.requestedKillSwitch = requestedKillSwitch;
+	}
+
+	private void refreshKillSwitchRuleForTarget(string targetFile) {
+		KillSwitchStatus currentKs = self.killSwitch.status();
+		if (!currentKs.isArmed() || targetFile.isEmpty()) { return; }
+		WireGuardProfile targetProfile = WireGuardProfile.fromFile(targetFile);
+		KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(self.tunnel.interfaceName(), targetProfile.endpoint, false, true);
+		self.killSwitch.enable(spec);
 	}
 
 	public void run() {
@@ -106,36 +120,86 @@ class VpnTunnelWork implements IBackgroundWork {
 			try { self.settings.clearRecent(); }
 			catch (string error) { self.problem = error; self.hasProblem = true; }
 		} else if (self.kind == VPN_WORK_SET_KILL_SWITCH) {
-			try { self.settings.setKillSwitch(self.requestedKillSwitch); }
-			catch (string error) { self.problem = error; self.hasProblem = true; }
-		} else if (self.kind == VPN_WORK_SWITCH_CONNECT) {
 			try {
-				if (!self.requestedFile.isEmpty()) { self.settings.choose(self.requestedFile); }
-				string target = self.requestedFile.isEmpty() ? self.settings.file() : self.requestedFile;
-				self.tunnel.connect(target);
+				if (self.requestedKillSwitch) {
+					string currentFile = self.settings.file();
+					WireGuardProfile currentProfile = WireGuardProfile.fromFile(currentFile);
+					KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(self.tunnel.interfaceName(), currentProfile.endpoint, false, true);
+					KillSwitchStatus applied = self.killSwitch.enable(spec);
+					if (!applied.isArmed()) {
+						throw applied.detail.isEmpty() ? "Kill Switch firewall rule verification failed." : applied.detail;
+					}
+					self.settings.setKillSwitch(true);
+				} else {
+					self.killSwitch.disable();
+					self.settings.setKillSwitch(false);
+				}
 			} catch (string error) {
 				self.problem = error;
 				self.hasProblem = true;
+				if (self.requestedKillSwitch) {
+					try { self.settings.setKillSwitch(false); } catch (string ignored) {}
+				}
+			}
+		} else if (self.kind == VPN_WORK_SWITCH_CONNECT) {
+			try {
+				string target = self.requestedFile.isEmpty() ? self.settings.file() : self.requestedFile;
+				self.refreshKillSwitchRuleForTarget(target);
+				self.tunnel.connect(target);
+				self.settings.chooseAndMarkConnected(self.requestedFile, DateTime.nowUtc().toUnix());
+			} catch (string error) {
+				self.problem = error;
+				self.hasProblem = true;
+				if (!self.requestedFile.isEmpty()) {
+					try { self.settings.choose(self.requestedFile); } catch (string ignored) {}
+				}
+				if (self.tunnel.state() == TUNNEL_DOWN) {
+					try { self.settings.clearConnectedSince(); } catch (string ignored) {}
+				}
 			}
 		} else if (self.kind == VPN_WORK_CONNECT) {
 			try {
 				string target = self.requestedFile.isEmpty() ? self.settings.file() : self.requestedFile;
+				self.refreshKillSwitchRuleForTarget(target);
 				self.tunnel.connect(target);
+				self.settings.setConnectedSince(DateTime.nowUtc().toUnix());
+			} catch (string error) {
+				self.problem = error;
+				self.hasProblem = true;
+				if (self.tunnel.state() == TUNNEL_DOWN) {
+					try { self.settings.clearConnectedSince(); } catch (string ignored) {}
+				}
+			}
+		} else if (self.kind == VPN_WORK_DISCONNECT) {
+			try {
+				self.tunnel.disconnect();
+				self.settings.clearConnectedSince();
 			} catch (string error) {
 				self.problem = error;
 				self.hasProblem = true;
 			}
-		} else if (self.kind == VPN_WORK_DISCONNECT) {
-			try { self.tunnel.disconnect(); }
-			catch (string error) { self.problem = error; self.hasProblem = true; }
 		}
 		SettingsSnapshot snapshot = self.settings.load();
 		self.file = snapshot.file;
 		self.recentFiles = snapshot.recentFiles;
-		self.killSwitch = snapshot.killSwitch;
+		self.killSwitchDesired = snapshot.killSwitch;
+		self.connectedSinceEpoch = snapshot.connectedSinceEpoch;
+		try {
+			self.killSwitchStatus = self.killSwitch.status();
+		} catch (string error) {
+			self.killSwitchStatus = KillSwitchStatus.failed("firewall", false, error);
+		}
 		if (self.kind != VPN_WORK_SET_KILL_SWITCH) {
 			self.profile = WireGuardProfile.fromFile(self.file);
 			self.state = self.tunnel.state();
+			if (self.state == TUNNEL_UP && self.connectedSinceEpoch <= 0LL) {
+				long long nowSec = DateTime.nowUtc().toUnix();
+				self.connectedSinceEpoch = nowSec;
+				try { self.settings.setConnectedSince(nowSec); } catch (string ignored) {}
+			} else if (self.state == TUNNEL_DOWN && self.connectedSinceEpoch > 0LL) {
+				self.connectedSinceEpoch = 0LL;
+				try { self.settings.clearConnectedSince(); } catch (string ignored) {}
+			}
 		}
 	}
 }
@@ -363,6 +427,13 @@ class VpnWindowStateObserver implements IWindowStateHandler {
 	public @ui void stateChanged(WindowState state) { self.window.onWindowStateChanged(state); }
 }
 
+class VpnWindowScreenObserver implements IWindowScreenHandler {
+	private VpnWindow window;
+	public VpnWindowScreenObserver(VpnWindow window) { self.window = window; }
+
+	public @ui void screenChanged(WindowState state) { self.window.onWindowScreenChanged(state); }
+}
+
 class VpnProfileCardPointerHandler implements IViewPointerHandler {
 	private VpnWindow window;
 	public VpnProfileCardPointerHandler(VpnWindow window) { self.window = window; }
@@ -418,6 +489,7 @@ class VpnDismissErrorPointerHandler implements IViewPointerHandler {
 class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private Settings settings;
 	private ITunnel tunnel;
+	private IKillSwitch killSwitch;
 	private CallbackScope actions;
 	private IWindow window;
 	private IPanel root;
@@ -509,8 +581,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private bool settingsPressed = false;
 	private bool settingsIconHoveredRendered = false;
 	private bool settingsIconInitialized = false;
-	private bool killSwitchIconEnabledRendered = false;
-	private bool killSwitchIconInitialized = false;
+	private int killSwitchHeroIconMode = -1;
+	private int killSwitchRowIconMode = -1;
 	private bool copyHovered = false;
 	private bool copyPressed = false;
 	private bool dismissHovered = false;
@@ -529,7 +601,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private BackgroundDispatchHandle? activeSettingsHandle = null;
 	private string file = "";
 	private Vector<string> recentFiles = [];
-	private bool killSwitchEnabled = false;
+	private bool killSwitchDesired = false;
+	private KillSwitchStatus killSwitchStatus = KillSwitchStatus.off("unknown", false);
 	private WireGuardProfile profile = WireGuardProfile.empty();
 	private TunnelState tunnelState = TUNNEL_DOWN;
 	private VpnActionKind actionInFlight = VPN_ACTION_NONE;
@@ -540,7 +613,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private bool closed = false;
 	private bool adjustingWindowSize = false;
 	private long long actionGeneration = 0LL;
-	private long long connectedSinceMs = -1LL;
+	private long long connectedSinceEpochSec = -1LL;
 	private long long copyToken = 0LL;
 	private string rawProblem = "";
 	private NormalizedError? activeError = null;
@@ -566,16 +639,21 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private string renderedMenuSignature = "";
 	private long long lastRenderTimestampNs = 0LL;
 
-	public VpnWindow(Settings settings, ITunnel tunnel, CallbackScope actions) {
+	class string shortcutText(string key, bool apple = Platform.isApple()) { return apple ? f"Cmd+{key}" : f"Ctrl+{key}"; }
+
+	class string confirmKeyText(bool apple = Platform.isApple()) { return apple ? "Return" : "Enter"; }
+
+	public VpnWindow(Settings settings, ITunnel tunnel, CallbackScope actions, IKillSwitch? killSwitch = null) {
 		self.settings = settings;
 		self.tunnel = tunnel;
+		self.killSwitch = killSwitch != null ? killSwitch : SystemKillSwitch();
 		self.actions = actions;
-		self.icons = ShieldIcons();
 
 		GUI.setAppName("VPN");
 		self.window = GUI.createWindow("VPN", 400.0, 316.0);
 		self.window.setMinimumContentSize(360.0, 296.0);
 		self.window.setDarkAppearance(true);
+		self.icons = ShieldIcons(self.window.state().backingScale);
 
 		self.root = GUI.createPanel(RGBA(24, 26, 30, 255), 0.0);
 		self.root.setDarkAppearance(true);
@@ -623,7 +701,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.settingsButton.setBordered(false);
 		self.settingsButton.setTransparent(true);
 		self.settingsButton.setCursor(VIEW_CURSOR_POINTER);
-		self.settingsButton.setToolTip("VPN Settings and Kill Switch (Cmd+,)");
+		self.settingsButton.setToolTip(f"VPN Settings and Kill Switch ({VpnWindow.shortcutText(",")})");
 		self.settingsButton.setAccessibilityLabel("VPN Settings");
 
 		self.heroCard.attach(self.shieldView);
@@ -655,7 +733,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.serverPickerButton.setBordered(false);
 		self.serverPickerButton.setTransparent(true);
 		self.serverPickerButton.setCursor(VIEW_CURSOR_POINTER);
-		self.serverPickerButton.setToolTip("Switch WireGuard server profile (Cmd+P)");
+		self.serverPickerButton.setToolTip(f"Switch WireGuard server profile ({VpnWindow.shortcutText("P")})");
 		self.serverPickerButton.setAccessibilityLabel("Switch server profile");
 
 		// Secondary button pill: Change...
@@ -677,7 +755,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.changeButton.setBordered(false);
 		self.changeButton.setTransparent(true);
 		self.changeButton.setCursor(VIEW_CURSOR_POINTER);
-		self.changeButton.setToolTip("Choose a different WireGuard configuration file (Cmd+O)");
+		self.changeButton.setToolTip(f"Choose a different WireGuard configuration file ({VpnWindow.shortcutText("O")})");
 		self.changeButton.setAccessibilityLabel("Change WireGuard configuration");
 
 		self.profileDivider = GUI.createPanel(RGBA(46, 50, 59, 255), 0.0);
@@ -784,7 +862,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.primaryButton.setBordered(false);
 		self.primaryButton.setTransparent(true);
 		self.primaryButton.setCursor(VIEW_CURSOR_POINTER);
-		self.primaryButton.setToolTip("Select a WireGuard .conf file to configure the tunnel (Cmd+O)");
+		self.primaryButton.setToolTip(f"Select a WireGuard .conf file to configure the tunnel ({VpnWindow.shortcutText("O")})");
 
 		// Anchored Server Picker Popover
 		self.serverPickerPopover = Popover(self.actions, 248.0, 212.0);
@@ -849,7 +927,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.serverPickerPopover.setContent(self.serverPickerContent, 10.0);
 
 		// Anchored Settings Popover (Kill Switch + Clear Recent + Done)
-		self.settingsPopover = Popover(self.actions, 260.0, 162.0);
+		self.settingsPopover = Popover(self.actions, 292.0, 166.0);
 		self.settingsPopover.setStyle(RGBA(36, 39, 46, 255), RGBA(76, 82, 95, 255), 10.0);
 		self.settingsContent = GUI.createPanel(RGBA(36, 39, 46, 255), 0.0);
 		self.settingsContent.setDarkAppearance(true);
@@ -957,6 +1035,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.settingsPopover.onDismissed(VpnPopoverDismissedHandler(self), self.actions);
 		self.window.onKey(self, self.actions);
 		self.window.onStateChanged(VpnWindowStateObserver(self), self.actions);
+		self.window.onScreenChanged(VpnWindowScreenObserver(self), self.actions);
 
 		self.syncMenuBar(true);
 		self.layout(self.window.contentWidth(), self.window.contentHeight());
@@ -1007,7 +1086,17 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 
 	public bool isSettingsOpen() { return self.settingsPopover.isVisible(); }
 
-	public bool isKillSwitchEnabled() { return self.killSwitchEnabled; }
+	public bool isKillSwitchEnabled() { return self.killSwitchStatus.isArmed(); }
+
+	public KillSwitchStatus killSwitchState() { return self.killSwitchStatus; }
+
+	public string statusSubtitleText() { return self.statusSubtitle.text(); }
+
+	public string killSwitchSubtitleText() { return self.killSwitchRowSubtitle.text(); }
+
+	public string killSwitchToggleText() { return self.killSwitchToggleLabel.text(); }
+
+	public double iconBackingScale() { return self.icons.scale; }
 
 	public string activeProfilePath() { return self.file; }
 
@@ -1029,11 +1118,28 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		SettingsSnapshot snapshot = self.settings.load();
 		self.file = snapshot.file;
 		self.recentFiles = snapshot.recentFiles;
-		self.killSwitchEnabled = snapshot.killSwitch;
+		self.killSwitchDesired = snapshot.killSwitch;
+		try {
+			self.killSwitchStatus = self.killSwitch.status();
+		} catch (string error) {
+			self.killSwitchStatus = KillSwitchStatus.failed("firewall", false, error);
+		}
 		self.profile = WireGuardProfile.fromFile(self.file);
 		self.tunnelState = self.tunnel.state();
-		if (self.tunnelState == TUNNEL_UP) { self.connectedSinceMs = MonotonicClock.milliseconds(); }
-		else { self.connectedSinceMs = -1LL; }
+		if (self.tunnelState == TUNNEL_UP) {
+			long long nowSec = DateTime.nowUtc().toUnix();
+			if (snapshot.connectedSinceEpoch > 0LL && snapshot.connectedSinceEpoch <= nowSec) {
+				self.connectedSinceEpochSec = snapshot.connectedSinceEpoch;
+			} else {
+				self.connectedSinceEpochSec = nowSec;
+				try { self.settings.setConnectedSince(nowSec); } catch (string ignored) {}
+			}
+		} else {
+			self.connectedSinceEpochSec = -1LL;
+			if (snapshot.connectedSinceEpoch > 0LL) {
+				try { self.settings.clearConnectedSince(); } catch (string ignored) {}
+			}
+		}
 		self.render();
 		self.window.show();
 		self.scheduleIdleRefresh();
@@ -1131,7 +1237,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	public @ui void refresh() {
 		if (self.closed || self.refreshInFlight || self.actionInFlight != VPN_ACTION_NONE) { return; }
 		self.refreshInFlight = true;
-		var work = VpnTunnelWork(VPN_WORK_REFRESH, self.actionGeneration, self.settings, self.tunnel);
+		var work = VpnTunnelWork(VPN_WORK_REFRESH, self.actionGeneration, self.settings, self.tunnel, self.killSwitch);
 		GUI.post(VpnSubmitBackgroundWork(self, work, VpnTunnelCompletion(self, work), 2, self.actionGeneration));
 	}
 
@@ -1187,14 +1293,15 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 
 	public @ui void setKillSwitch(bool enabled) {
 		if (self.closed) { return; }
-		self.killSwitchEnabled = enabled;
+		self.killSwitchDesired = enabled;
 		self.killSwitchSaveInFlight = true;
+		// Never optimistically claim armed before live OS firewall rule verification succeeds.
 		self.render();
-		var work = VpnTunnelWork(VPN_WORK_SET_KILL_SWITCH, self.actionGeneration, self.settings, self.tunnel, "", enabled);
+		var work = VpnTunnelWork(VPN_WORK_SET_KILL_SWITCH, self.actionGeneration, self.settings, self.tunnel, self.killSwitch, "", enabled);
 		GUI.post(VpnSubmitBackgroundWork(self, work, VpnTunnelCompletion(self, work), 3, self.actionGeneration));
 	}
 
-	public @ui void toggleKillSwitch() { self.setKillSwitch(!self.killSwitchEnabled); }
+	public @ui void toggleKillSwitch() { self.setKillSwitch(!self.killSwitchStatus.isArmed()); }
 
 	public @ui void choose() {
 		if (self.closed || self.chooserOpen) { return; }
@@ -1328,7 +1435,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	}
 
 	private @ui void dispatchTunnelWork(VpnWorkKind kind, string requestedFile) {
-		var work = VpnTunnelWork(kind, self.actionGeneration, self.settings, self.tunnel, requestedFile, self.killSwitchEnabled);
+		var work = VpnTunnelWork(kind, self.actionGeneration, self.settings, self.tunnel, self.killSwitch, requestedFile, self.killSwitchDesired);
 		GUI.post(VpnSubmitBackgroundWork(self, work, VpnTunnelCompletion(self, work), 1, self.actionGeneration));
 	}
 
@@ -1364,8 +1471,10 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		} else if (work.kind == VPN_WORK_SET_KILL_SWITCH) {
 			self.killSwitchSaveInFlight = false;
 			self.activeSettingsHandle = null;
+			self.killSwitchDesired = work.killSwitchDesired;
+			self.killSwitchStatus = work.killSwitchStatus;
 			if (work.hasProblem) { self.setErrorState(work.problem); }
-			self.killSwitchEnabled = work.killSwitch;
+			else { self.clearErrorState(); }
 			self.render();
 			return;
 		} else {
@@ -1383,15 +1492,18 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		TunnelState previous = self.tunnelState;
 		self.file = work.file;
 		self.recentFiles = work.recentFiles;
-		self.killSwitchEnabled = work.killSwitch;
+		self.killSwitchDesired = work.killSwitchDesired;
+		self.killSwitchStatus = work.killSwitchStatus;
 		self.profile = work.profile;
 		self.tunnelState = work.state;
 		if (self.tunnelState == TUNNEL_UP) {
-			if (previous != TUNNEL_UP || self.connectedSinceMs < 0LL) {
-				self.connectedSinceMs = MonotonicClock.milliseconds();
+			if (work.connectedSinceEpoch > 0LL) {
+				self.connectedSinceEpochSec = work.connectedSinceEpoch;
+			} else if (previous != TUNNEL_UP || self.connectedSinceEpochSec <= 0LL) {
+				self.connectedSinceEpochSec = DateTime.nowUtc().toUnix();
 			}
 		} else {
-			self.connectedSinceMs = -1LL;
+			self.connectedSinceEpochSec = -1LL;
 		}
 		self.render();
 		self.syncUptimeTimer();
@@ -1459,8 +1571,32 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.uptimeTimer = GUI.postAfter(1.0, VpnUptimeTickWork(self));
 	}
 
+	private @ui void syncBackingScale(double rawScale) {
+		if (self.closed) { return; }
+		double nextScale = ShieldIcons.normalizeScale(rawScale);
+		if (Math.abs(nextScale - self.icons.scale) < 0.05) { return; }
+		self.icons = ShieldIcons(nextScale);
+		self.shieldInitialized = false;
+		self.changeIconInitialized = false;
+		self.pickerIconInitialized = false;
+		self.settingsIconInitialized = false;
+		self.killSwitchHeroIconMode = -1;
+		self.killSwitchRowIconMode = -1;
+		self.dismissIconInitialized = false;
+		for rowCheck in self.serverRowChecks {
+			rowCheck.setImage(self.icons.checkActive);
+		}
+		self.render();
+	}
+
+	public @ui void onWindowScreenChanged(WindowState state) {
+		if (self.closed || !self.window.isOpen()) { return; }
+		self.syncBackingScale(state.backingScale);
+	}
+
 	public @ui void onWindowStateChanged(WindowState state) {
 		if (self.closed || self.adjustingWindowSize || !self.window.isOpen()) { return; }
+		self.syncBackingScale(state.backingScale);
 		if (state.width <= 0.0 || state.height <= 0.0) { return; }
 		bool widthChanged = Math.abs(state.width - self.layoutWidth) >= 0.5;
 		bool heightChanged = Math.abs(state.height - self.layoutHeight) >= 0.5;
@@ -1710,7 +1846,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			self.serverPickerBrowseIcon.setImage(self.icons.folderEnabled);
 			self.serverPickerBrowseLabel.setTextColor(RGBA(236, 240, 248, 255));
 			self.serverPickerBrowseButton.setCursor(VIEW_CURSOR_POINTER);
-			self.serverPickerBrowseButton.setToolTip("Browse for another WireGuard configuration file (Cmd+O)");
+			self.serverPickerBrowseButton.setToolTip(f"Browse for another WireGuard configuration file ({VpnWindow.shortcutText("O")})");
 		} else {
 			self.serverPickerBrowseSurface.setFill(RGBA(38, 41, 48, 255));
 			self.serverPickerBrowseSurface.setBorder(RGBA(54, 58, 68, 255), 1.0);
@@ -1778,24 +1914,36 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	}
 
 	private @ui void syncSettingsPopoverContent() {
-		bool ks = self.killSwitchEnabled;
-		if (!self.killSwitchIconInitialized || self.killSwitchIconEnabledRendered != ks) {
-			self.killSwitchRowIcon.setImage(ks ? self.icons.lockEnabled : self.icons.lockDisabled);
-			self.killSwitchIconEnabledRendered = ks;
-			self.killSwitchIconInitialized = true;
+		KillSwitchPresentation pres = KillSwitchPresentation.fromStatus(self.killSwitchStatus, self.killSwitchDesired);
+		bool armed = pres.showArmedBadge;
+		bool warn = !armed && (pres.showWarningBadge || self.killSwitchStatus.needsHelper());
+		int desiredIconMode = armed ? 1 : (warn ? 2 : 0);
+		if (self.killSwitchRowIconMode != desiredIconMode) {
+			self.killSwitchRowIcon.setImage(armed ? self.icons.lockEnabled : (warn ? self.icons.lockWarning : self.icons.lockDisabled));
+			self.killSwitchRowIconMode = desiredIconMode;
 		}
-		if (ks) {
+		self.killSwitchRowSubtitle.setText(pres.settingsSubtitle);
+		self.killSwitchToggleLabel.setText(pres.toggleText);
+		self.killSwitchToggleButton.setTitle(pres.toggleText);
+		if (armed) {
+			self.killSwitchRowSubtitle.setTextColor(RGBA(116, 224, 142, 255));
 			self.killSwitchToggleSurface.setFill(RGBA(52, 199, 89, 255));
 			self.killSwitchToggleSurface.setBorder(RGBA(98, 224, 130, 255), 1.0);
-			self.killSwitchToggleLabel.setText("ON");
 			self.killSwitchToggleLabel.setTextColor(RGBA(14, 24, 18, 255));
-			self.killSwitchToggleButton.setTitle("ON");
+			self.killSwitchToggleButton.setToolTip("Disable OS firewall Kill Switch");
+		} else if (warn) {
+			self.killSwitchRowSubtitle.setTextColor(RGBA(245, 166, 35, 255));
+			self.killSwitchToggleSurface.setFill(RGBA(245, 166, 35, 34));
+			self.killSwitchToggleSurface.setBorder(RGBA(245, 166, 35, 145), 1.0);
+			self.killSwitchToggleLabel.setTextColor(RGBA(255, 206, 98, 255));
+			string detailTip = !self.killSwitchStatus.detail.isEmpty() ? self.killSwitchStatus.detail : "Kill Switch requires privileged OS firewall helper";
+			self.killSwitchToggleButton.setToolTip(detailTip);
 		} else {
+			self.killSwitchRowSubtitle.setTextColor(RGBA(155, 163, 178, 255));
 			self.killSwitchToggleSurface.setFill(RGBA(58, 63, 75, 255));
 			self.killSwitchToggleSurface.setBorder(RGBA(86, 93, 108, 255), 1.0);
-			self.killSwitchToggleLabel.setText("OFF");
 			self.killSwitchToggleLabel.setTextColor(RGBA(220, 224, 234, 255));
-			self.killSwitchToggleButton.setTitle("OFF");
+			self.killSwitchToggleButton.setToolTip("Enable OS firewall Kill Switch");
 		}
 		bool canClear = !self.recentFiles.isEmpty() && self.phase() != VPN_UI_CONNECTING && self.phase() != VPN_UI_RECONNECTING && self.phase() != VPN_UI_DISCONNECTING;
 		self.settingsClearRecentButton.setEnabled(canClear);
@@ -1921,12 +2069,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 				self.disconnect();
 				return true;
 			}
-			if (current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED || current == VPN_UI_CONNECTED) {
-				self.close();
-				self.window.close();
-				GUI.requestQuit();
-				return true;
-			}
+			// Never quit the app or tear down an active VPN session on Escape.
 			return false;
 		}
 		if (event.key == APP_KEY_COMMA && onlyPrimary) {
@@ -1994,7 +2137,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private @ui void syncMenuBar(bool force = false) {
 		if (self.closed || !GUI.hasSystemMenuBar()) { return; }
 		VpnUiPhase current = self.phase();
-		int flags = (int)current * 64 + (self.killSwitchEnabled ? 32 : 0) + (self.profile.configured() ? 16 : 0) + (self.profile.hasEndpoint ? 8 : 0) + (self.profile.hasAddress ? 4 : 0) + (self.profile.exists ? 2 : 0);
+		bool ksArmed = self.killSwitchStatus.isArmed();
+		int flags = (int)current * 64 + (ksArmed ? 32 : 0) + (self.profile.configured() ? 16 : 0) + (self.profile.hasEndpoint ? 8 : 0) + (self.profile.hasAddress ? 4 : 0) + (self.profile.exists ? 2 : 0);
 		string signature = f"{flags}|{self.file}|{Strings.join(self.recentFiles, "\n")}";
 		if (!force && signature == self.renderedMenuSignature) { return; }
 		self.renderedMenuSignature = signature;
@@ -2018,7 +2162,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 
 		var fileMenu = Menu("File").add((int)VPN_MENU_FILE_CHOOSE, "Choose Configuration…", canChange, false, KeyChord.parse("Primary+O")).add((int)VPN_MENU_FILE_SWITCH_SERVER, "Switch Server…", canSwitch, false, KeyChord.parse("Primary+P")).addSubmenu(self.buildRecentProfilesMenu(canSwitch), canSwitch).addSeparator().add((int)VPN_MENU_FILE_SETTINGS, "Settings…", true, false, KeyChord.parse("Primary+,")).addSeparator().add((int)VPN_MENU_FILE_CLOSE, "Close Window", true, false, KeyChord.parse("Primary+W"));
 
-		var tunnelMenu = Menu("Tunnel").add((int)VPN_MENU_TUNNEL_PRIMARY, primaryLabel, canPrimary, false, primaryChord).add((int)VPN_MENU_TUNNEL_RECONNECT, "Reconnect", canReconnect).add((int)VPN_MENU_TUNNEL_KILL_SWITCH, "Kill Switch", true, self.killSwitchEnabled).add((int)VPN_MENU_TUNNEL_REFRESH, "Refresh Status", true, false, KeyChord.parse("Primary+R")).addSeparator().add((int)VPN_MENU_TUNNEL_COPY_ENDPOINT, "Copy Endpoint", self.profile.hasEndpoint).add((int)VPN_MENU_TUNNEL_COPY_ADDRESS, "Copy Tunnel IP", self.profile.hasAddress).add((int)VPN_MENU_TUNNEL_COPY_PATH, "Copy Config Path", self.profile.configured()).add((int)VPN_MENU_TUNNEL_REVEAL_CONFIG, self.revealConfigLabel(), canReveal);
+		var tunnelMenu = Menu("Tunnel").add((int)VPN_MENU_TUNNEL_PRIMARY, primaryLabel, canPrimary, false, primaryChord).add((int)VPN_MENU_TUNNEL_RECONNECT, "Reconnect", canReconnect).add((int)VPN_MENU_TUNNEL_KILL_SWITCH, "Kill Switch", true, ksArmed).add((int)VPN_MENU_TUNNEL_REFRESH, "Refresh Status", true, false, KeyChord.parse("Primary+R")).addSeparator().add((int)VPN_MENU_TUNNEL_COPY_ENDPOINT, "Copy Endpoint", self.profile.hasEndpoint).add((int)VPN_MENU_TUNNEL_COPY_ADDRESS, "Copy Tunnel IP", self.profile.hasAddress).add((int)VPN_MENU_TUNNEL_COPY_PATH, "Copy Config Path", self.profile.configured()).add((int)VPN_MENU_TUNNEL_REVEAL_CONFIG, self.revealConfigLabel(), canReveal);
 
 		var bar = MenuBar("VPN").add(fileMenu).add(tunnelMenu);
 		var prior = self.menuBarReg;
@@ -2031,9 +2175,9 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		VpnUiPhase current = self.phase();
 		if (current == VPN_UI_CONNECTED) {
 			long long elapsedSec = 0LL;
-			if (self.connectedSinceMs >= 0LL) {
-				long long delta = MonotonicClock.milliseconds() - self.connectedSinceMs;
-				if (delta > 0LL) { elapsedSec = delta / 1000LL; }
+			if (self.connectedSinceEpochSec > 0LL) {
+				long long delta = DateTime.nowUtc().toUnix() - self.connectedSinceEpochSec;
+				if (delta > 0LL) { elapsedSec = delta; }
 			}
 			self.statusSubtitle.setText(f"Protected · {WireGuardProfile.formatUptime(elapsedSec)}");
 			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
@@ -2047,11 +2191,18 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			self.statusSubtitle.setText("Closing WireGuard tunnel…");
 			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
 		} else if (self.activeError != null) {
-			self.statusSubtitle.setText("Last connection attempt failed");
+			self.statusSubtitle.setText("Last action failed");
 			self.statusSubtitle.setTextColor(RGBA(235, 158, 152, 255));
 		} else if (current == VPN_UI_DISCONNECTED) {
-			self.statusSubtitle.setText(self.killSwitchEnabled ? "Ready · Kill Switch armed" : "Ready to connect");
-			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+			KillSwitchPresentation pres = KillSwitchPresentation.fromStatus(self.killSwitchStatus, self.killSwitchDesired);
+			self.statusSubtitle.setText(pres.disconnectedSubtitle);
+			if (pres.showArmedBadge) {
+				self.statusSubtitle.setTextColor(RGBA(116, 224, 142, 255));
+			} else if (pres.showWarningBadge) {
+				self.statusSubtitle.setTextColor(RGBA(245, 166, 35, 255));
+			} else {
+				self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+			}
 		} else {
 			self.statusSubtitle.setText("Select a WireGuard file to begin");
 			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
@@ -2135,7 +2286,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			self.primaryButtonLabel.setText("Disconnect");
 			self.primaryButton.setRole(BUTTON_ROLE_DESTRUCTIVE);
 			self.primaryButton.setEnabled(true);
-			self.primaryButton.setToolTip("Disconnect the active WireGuard VPN tunnel (Return)");
+			self.primaryButton.setToolTip(f"Disconnect the active WireGuard VPN tunnel ({VpnWindow.confirmKeyText()})");
 		} else if (current == VPN_UI_CONNECTING) {
 			tone = SHIELD_TONE_CONNECTING;
 			dotColor = RGBA(245, 166, 35, 255);
@@ -2180,7 +2331,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			self.primaryButtonLabel.setText("Connect");
 			self.primaryButton.setRole(BUTTON_ROLE_PRIMARY);
 			self.primaryButton.setEnabled(true);
-			self.primaryButton.setToolTip("Connect the WireGuard VPN tunnel (Return)");
+			self.primaryButton.setToolTip(f"Connect the WireGuard VPN tunnel ({VpnWindow.confirmKeyText()})");
 		} else {
 			if (showError) {
 				tone = SHIELD_TONE_ERROR;
@@ -2192,7 +2343,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			self.primaryButtonLabel.setText("Choose WireGuard File…");
 			self.primaryButton.setRole(BUTTON_ROLE_PRIMARY);
 			self.primaryButton.setEnabled(true);
-			self.primaryButton.setToolTip("Select a WireGuard .conf file to configure the tunnel (Cmd+O)");
+			self.primaryButton.setToolTip(f"Select a WireGuard .conf file to configure the tunnel ({VpnWindow.shortcutText("O")})");
 		}
 		self.stylePrimarySurface();
 
@@ -2205,7 +2356,26 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.statusDot.setFill(dotColor);
 		self.heroCard.setBorder(heroBorder, 1.0);
 		self.statusSpinner.setVisible(spinning);
-		self.killSwitchHeroBadge.setVisible(self.killSwitchEnabled);
+		KillSwitchPresentation ksPres = KillSwitchPresentation.fromStatus(self.killSwitchStatus, self.killSwitchDesired);
+		bool ksArmed = ksPres.showArmedBadge;
+		bool ksWarn = ksPres.showWarningBadge;
+		int desiredHeroMode = ksArmed ? 1 : (ksWarn ? 2 : 0);
+		self.killSwitchHeroBadge.setVisible(ksArmed || ksWarn);
+		if (ksArmed) {
+			self.killSwitchHeroBadge.setFill(RGBA(52, 199, 89, 34));
+			self.killSwitchHeroBadge.setBorder(RGBA(52, 199, 89, 108), 1.0);
+			self.killSwitchHeroBadge.setToolTip(f"Kill Switch armed ({self.killSwitchStatus.backend}): OS firewall blocks non-VPN traffic");
+			self.killSwitchHeroBadge.setAccessibilityLabel("Kill Switch armed");
+		} else if (ksWarn) {
+			self.killSwitchHeroBadge.setFill(RGBA(245, 166, 35, 34));
+			self.killSwitchHeroBadge.setBorder(RGBA(245, 166, 35, 130), 1.0);
+			self.killSwitchHeroBadge.setToolTip("Kill Switch: Helper Required (Off)");
+			self.killSwitchHeroBadge.setAccessibilityLabel("Kill Switch helper required");
+		}
+		if (self.killSwitchHeroIconMode != desiredHeroMode && desiredHeroMode != 0) {
+			self.killSwitchHeroIcon.setImage(ksArmed ? self.icons.lockEnabled : self.icons.lockWarning);
+			self.killSwitchHeroIconMode = desiredHeroMode;
+		}
 		self.styleSettingsSurface();
 		self.updateSubtitleText();
 
@@ -2235,10 +2405,10 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			bool canChange = current == VPN_UI_DISCONNECTED;
 			bool canSwitch = current == VPN_UI_DISCONNECTED || current == VPN_UI_CONNECTED;
 			self.serverPickerButton.setEnabled(canSwitch);
-			self.serverPickerButton.setToolTip(canSwitch ? "Switch WireGuard server profile (Cmd+P)" : "Wait for current tunnel transition to finish");
+			self.serverPickerButton.setToolTip(canSwitch ? f"Switch WireGuard server profile ({VpnWindow.shortcutText("P")})" : "Wait for current tunnel transition to finish");
 			self.styleServerPickerSurface();
 			self.changeButton.setEnabled(canChange);
-			string changeTip = "Choose a different WireGuard configuration file (Cmd+O)";
+			string changeTip = f"Choose a different WireGuard configuration file ({VpnWindow.shortcutText("O")})";
 			if (current == VPN_UI_CONNECTING || current == VPN_UI_RECONNECTING) {
 				changeTip = "Cancel the connection attempt before changing configuration";
 			} else if (!canChange) {
@@ -2329,7 +2499,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.settingsAnchorH = settingsSize;
 
 		double heroRightEdge = settingsX - 8.0;
-		if (self.killSwitchEnabled) {
+		if (self.killSwitchHeroBadge.isVisible()) {
 			double badgeSize = 22.0;
 			double badgeX = settingsX - 6.0 - badgeSize;
 			double badgeY = Math.floor((heroInnerH - badgeSize) * 0.5);

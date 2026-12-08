@@ -1,18 +1,25 @@
+import Library.Core.Bytes;
 import Library.Media.Image;
 import Library.System.FileSystem;
 import Library.System.FileSystem.IO;
+import Library.System.Platform;
+import Library.System.Process;
 import Library.Testing;
 import Library.UI.Native.Tray;
 
+import vpn.Executable;
 import vpn.Icon;
+import vpn.KillSwitch;
 import vpn.Profile;
 import vpn.Settings;
+import vpn.Tunnel;
 
 void testSettings() {
 	var directory = TestDir();
 	try {
 		var settings = Settings(directory.join("vpn"));
 		Expect.strEq(settings.file(), "", "nothing is chosen before a choice is made");
+		Expect.isTrue(settings.connectedSince() == 0LL, "connectedSince defaults to 0");
 		settings.choose("/keys/home.conf");
 		Expect.strEq(Settings(directory.join("vpn")).file(), "/keys/home.conf", "a choice outlives the program");
 		Expect.contains(Path.readAll(settings.location()), "\"file\": \"/keys/home.conf\"");
@@ -41,24 +48,31 @@ void testSettings() {
 		Expect.strEq(settings.file(), "/keys/p3.conf", "clearing recent preserves active file");
 		Expect.intEq(settings.recentFiles().length, 0, "clearing recent empties history");
 
-		// Kill Switch persistence across choose and clearRecent
+		// Kill Switch + wall-clock connectedSince persistence across choose and clearRecent
 		Expect.isFalse(settings.killSwitch(), "kill switch defaults to off");
 		settings.setKillSwitch(true);
+		settings.setConnectedSince(1765200123LL);
 		Expect.isTrue(Settings(directory.join("vpn")).killSwitch(), "kill switch persists across reloads");
+		Expect.isTrue(Settings(directory.join("vpn")).connectedSince() == 1765200123LL, "connectedSince persists across reloads");
 		Expect.strEq(Settings(directory.join("vpn")).file(), "/keys/p3.conf", "kill switch update preserves active file");
 		settings.choose("/keys/p6.conf");
 		Expect.isTrue(settings.killSwitch(), "choosing a profile preserves kill switch state");
+		Expect.isTrue(settings.connectedSince() == 1765200123LL, "choosing a profile preserves connectedSince");
 		settings.clearRecent();
 		Expect.isTrue(settings.killSwitch(), "clearing recent preserves kill switch state");
+		Expect.isTrue(settings.connectedSince() == 1765200123LL, "clearing recent preserves connectedSince");
+		settings.clearConnectedSince();
+		Expect.isTrue(Settings(directory.join("vpn")).connectedSince() == 0LL, "clearing connectedSince resets timestamp");
 		settings.setKillSwitch(false);
 		Expect.isFalse(Settings(directory.join("vpn")).killSwitch(), "kill switch disables cleanly");
 
-		// Legacy config.json without recent or killSwitch still loads cleanly
+		// Legacy config.json without recent, killSwitch, or connectedSince still loads cleanly
 		directory.writeFile("vpn/config.json", "{\"file\": \"/keys/legacy.conf\"}\n");
 		var legacyRecents = settings.recentFiles();
 		Expect.intEq(legacyRecents.length, 1, "legacy config exposes active file as recent");
 		Expect.strEq(legacyRecents.get(0), "/keys/legacy.conf", "legacy recent matches file");
 		Expect.isFalse(settings.killSwitch(), "legacy config without killSwitch defaults to false");
+		Expect.isTrue(settings.connectedSince() == 0LL, "legacy config without connectedSince defaults to 0");
 
 		bool refused = false;
 		try { settings.choose(""); } catch (string error) { refused = error == "No file was named"; }
@@ -124,14 +138,22 @@ void testErrorNormalizationAndUptime() {
 	Expect.strEq(invalid.headline, "Invalid configuration", "classifies invalid config headline");
 	Expect.strEq(invalid.cause, "Invalid WireGuard key", "cleans and capitalizes cause");
 
+	var ksErr = WireGuardProfile.normalizeError("Kill Switch requires root or a privileged pf helper to load anchor com.btrc.vpn.killswitch (/dev/pf permission denied).");
+	Expect.strEq(ksErr.headline, "Kill Switch unavailable", "classifies kill switch privilege error");
+
 	Expect.strEq(WireGuardProfile.formatUptime(-5LL), "00:00:00", "clamps negative uptime");
 	Expect.strEq(WireGuardProfile.formatUptime(0LL), "00:00:00", "formats zero uptime");
 	Expect.strEq(WireGuardProfile.formatUptime(765LL), "00:12:45", "formats mm:ss uptime");
 	Expect.strEq(WireGuardProfile.formatUptime(3661LL), "01:01:01", "formats hh:mm:ss uptime");
 }
 
-void testShieldIcons() {
-	var icons = ShieldIcons();
+void testShieldIconsAndBackingScale() {
+	var icons1x = ShieldIcons(1.0);
+	Expect.intEq(icons1x.disconnectedHero.width, 36, "1x hero badge width");
+	Expect.intEq(icons1x.folderEnabled.width, 13, "1x folder icon width");
+	Expect.intEq(icons1x.gearNormal.width, 12, "1x gear icon width");
+
+	var icons = ShieldIcons(2.0);
 	Expect.intEq(icons.disconnectedHero.width, 72, "2x disconnected badge width");
 	Expect.intEq(icons.disconnectedHero.height, 72, "2x disconnected badge height");
 	Expect.intEq(icons.connectingHero.width, 72, "2x connecting badge width");
@@ -142,7 +164,14 @@ void testShieldIcons() {
 	Expect.intEq(icons.gearNormal.width, 24, "2x gear icon width");
 	Expect.intEq(icons.chevronNormal.width, 24, "2x chevron icon width");
 	Expect.intEq(icons.lockEnabled.width, 24, "2x lock icon width");
+	Expect.intEq(icons.lockWarning.width, 24, "2x warning lock icon width");
 	Expect.intEq(icons.checkActive.width, 24, "2x check icon width");
+
+	var icons3x = ShieldIcons(3.0);
+	Expect.intEq(icons3x.disconnectedHero.width, 108, "3x hero badge width");
+	Expect.intEq(icons3x.folderEnabled.width, 39, "3x folder icon width");
+	Expect.intEq(icons3x.lockEnabled.width, 36, "3x lock icon width");
+
 	Expect.isFalse(icons.connectedHero.diff(icons.disconnectedHero).exact(), "connected shield differs visually from disconnected shield");
 	Expect.isFalse(icons.connectingHero.diff(icons.disconnectedHero).exact(), "connecting shield differs visually from disconnected shield");
 	Expect.isFalse(icons.errorHero.diff(icons.disconnectedHero).exact(), "error shield differs visually from disconnected shield");
@@ -151,16 +180,242 @@ void testShieldIcons() {
 	Expect.isFalse(icons.gearNormal.diff(icons.gearHovered).exact(), "normal and hovered gear icons differ");
 	Expect.isFalse(icons.chevronNormal.diff(icons.chevronDisabled).exact(), "enabled and disabled chevron icons differ");
 	Expect.isFalse(icons.lockEnabled.diff(icons.lockDisabled).exact(), "enabled and disabled lock icons differ");
-	// Verify desktop platform reports SystemTray availability without #if guards
+	Expect.isFalse(icons.lockWarning.diff(icons.lockEnabled).exact(), "warning and enabled lock icons differ");
+	Expect.isFalse(icons.lockWarning.diff(icons.lockDisabled).exact(), "warning and disabled lock icons differ");
+
 	bool trayAvail = SystemTray.isAvailable();
 	Expect.isTrue(trayAvail, "desktop targets expose SystemTray.isAvailable() == true");
+}
+
+void testKillSwitchRulesAndHonestUiContract() {
+	// 1. Endpoint literal parsing and strict validation (zero injection)
+	var ep4 = KillSwitchEndpoint.parse("203.0.113.10:51820", false);
+	Expect.isTrue(ep4.valid && !ep4.isIpv6 && ep4.host == "203.0.113.10" && ep4.port == 51820, "parses IPv4 endpoint");
+
+	var ep6 = KillSwitchEndpoint.parse("[2001:db8::1]:51820", false);
+	Expect.isTrue(ep6.valid && ep6.isIpv6 && ep6.host == "2001:db8::1" && ep6.port == 51820, "parses IPv6 endpoint");
+
+	Expect.isFalse(KillSwitchEndpoint.parse("203.0.113.10:0", false).valid, "rejects port 0");
+	Expect.isFalse(KillSwitchEndpoint.parse("203.0.113.10:70000", false).valid, "rejects out-of-range port");
+	Expect.isFalse(KillSwitchEndpoint.parse("203.0.113.10; accept:51820", false).valid, "rejects rule injection in IPv4");
+	Expect.isFalse(KillSwitchEndpoint.parse("[2001:db8::1; pass all]:51820", false).valid, "rejects rule injection in IPv6");
+	Expect.isFalse(KillSwitchEndpoint.parse("[:1]:51820", false).valid, "rejects malformed leading single colon IPv6");
+
+	// 2. Linux nftables ruleset generation (IPv4, IPv4+LAN, IPv6, strict lockdown)
+	var spec4 = KillSwitchRuleSpec("vpn", "203.0.113.10", 51820, false, false);
+	string nft4 = KillSwitchRuleGenerator.renderNftables(spec4);
+	Expect.contains(nft4, "table inet btrc_vpn_killswitch", "uses dedicated nftables table");
+	Expect.contains(nft4, "type filter hook output priority 0; policy drop;", "drops non-VPN egress by default");
+	Expect.contains(nft4, "oifname \"lo\" accept", "permits loopback");
+	Expect.contains(nft4, "oifname \"vpn\" accept", "permits VPN tunnel interface");
+	Expect.contains(nft4, "ip daddr 203.0.113.10 udp dport 51820 accept", "permits WireGuard endpoint UDP");
+	Expect.isFalse(nft4.contains("192.168.0.0/16"), "excludes LAN when allowLan=false");
+	Expect.isTrue(KillSwitchRuleGenerator.verifyNftablesOutput(nft4), "nftables verifier accepts valid active table");
+
+	var spec4Lan = KillSwitchRuleSpec("vpn", "203.0.113.10", 51820, false, true);
+	string nft4Lan = KillSwitchRuleGenerator.renderNftables(spec4Lan);
+	Expect.contains(nft4Lan, "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16", "permits RFC1918 LAN when allowLan=true");
+	Expect.contains(nft4Lan, "fe80::/10, fc00::/7", "permits IPv6 LAN when allowLan=true");
+
+	var spec6 = KillSwitchRuleSpec("vpn", "2001:db8::1", 51820, true, false);
+	string nft6 = KillSwitchRuleGenerator.renderNftables(spec6);
+	Expect.contains(nft6, "ip6 daddr 2001:db8::1 udp dport 51820 accept", "permits IPv6 WireGuard endpoint UDP");
+
+	var specLockdown = KillSwitchRuleSpec("vpn");
+	string nftLock = KillSwitchRuleGenerator.renderNftables(specLockdown);
+	Expect.contains(nftLock, "policy drop;", "strict lockdown still drops non-VPN egress");
+	Expect.isFalse(nftLock.contains("udp dport"), "strict lockdown omits endpoint exception");
+
+	// Verifier rejects empty or permissive nftables output
+	Expect.isFalse(KillSwitchRuleGenerator.verifyNftablesOutput(""), "rejects empty nft output");
+	Expect.isFalse(KillSwitchRuleGenerator.verifyNftablesOutput("table inet btrc_vpn_killswitch { chain output { policy accept; } }"), "rejects permissive nft output");
+
+	// Rejects malicious interface names
+	bool rejectedBadIface = false;
+	try { KillSwitchRuleGenerator.renderNftables(KillSwitchRuleSpec("vpn; accept")); }
+	catch (string ignored) { rejectedBadIface = true; }
+	Expect.isTrue(rejectedBadIface, "rejects shell/nft metacharacters in interface name");
+
+	// 3. macOS pf anchor ruleset generation + live pfctl -n syntax check on macOS
+	var pfSpec4 = KillSwitchRuleSpec("utun3", "203.0.113.10", 51820, false, false);
+	string pf4 = KillSwitchRuleGenerator.renderPf(pfSpec4);
+	Expect.contains(pf4, "pass quick on lo0 all", "pf permits loopback");
+	Expect.contains(pf4, "pass quick on utun3 all", "pf permits WireGuard utun interface");
+	Expect.contains(pf4, "pass out quick inet proto udp to 203.0.113.10 port 51820 keep state", "pf permits WireGuard endpoint UDP");
+	Expect.contains(pf4, "block drop out quick all", "pf drops non-VPN egress");
+	Expect.isFalse(pf4.contains("192.168.0.0/16"), "pf excludes LAN when allowLan=false");
+	Expect.isTrue(KillSwitchRuleGenerator.verifyPfOutput(pf4), "pf verifier accepts valid active anchor output");
+	Expect.isFalse(KillSwitchRuleGenerator.verifyPfOutput(""), "pf verifier rejects empty output");
+	Expect.isFalse(KillSwitchRuleGenerator.verifyPfOutput("pass out all\n"), "pf verifier rejects permissive output");
+
+	var pfSpec4Lan = KillSwitchRuleSpec("utun3", "203.0.113.10", 51820, false, true);
+	string pf4Lan = KillSwitchRuleGenerator.renderPf(pfSpec4Lan);
+	Expect.contains(pf4Lan, "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16", "pf permits LAN when allowLan=true");
+
+	var pfSpec6 = KillSwitchRuleSpec("utun3", "2001:db8::1", 51820, true, false);
+	string pf6 = KillSwitchRuleGenerator.renderPf(pfSpec6);
+	Expect.contains(pf6, "pass out quick inet6 proto udp to 2001:db8::1 port 51820 keep state", "pf permits IPv6 endpoint");
+
+	var pfSpecLock = KillSwitchRuleSpec("utun");
+	string pfLock = KillSwitchRuleGenerator.renderPf(pfSpecLock);
+
+	if (Platform.isMacOS() && FileSystem.isFile("/sbin/pfctl")) {
+		string anchor = KillSwitchRuleGenerator.macosAnchorName();
+		ExecResult chk4 = ChildProcess.run("/sbin/pfctl", ["-n", "-a", anchor, "-f", "-"], timeoutMilliseconds=5000, stdinData=pf4);
+		Expect.isTrue(chk4.ok(), f"pfctl -n validates IPv4 pf ruleset: {chk4.stderr()}");
+		ExecResult chk4Lan = ChildProcess.run("/sbin/pfctl", ["-n", "-a", anchor, "-f", "-"], timeoutMilliseconds=5000, stdinData=pf4Lan);
+		Expect.isTrue(chk4Lan.ok(), f"pfctl -n validates IPv4+LAN pf ruleset: {chk4Lan.stderr()}");
+		ExecResult chk6 = ChildProcess.run("/sbin/pfctl", ["-n", "-a", anchor, "-f", "-"], timeoutMilliseconds=5000, stdinData=pf6);
+		Expect.isTrue(chk6.ok(), f"pfctl -n validates IPv6 pf ruleset: {chk6.stderr()}");
+		ExecResult chkLock = ChildProcess.run("/sbin/pfctl", ["-n", "-a", anchor, "-f", "-"], timeoutMilliseconds=5000, stdinData=pfLock);
+		Expect.isTrue(chkLock.ok(), f"pfctl -n validates lockdown pf ruleset: {chkLock.stderr()}");
+	}
+	if (Platform.isLinux()) {
+		string? nftBin = Process.findExecutable("nft");
+		if (nftBin != null) {
+			ExecResult chkNft = ChildProcess.run(nftBin, ["-c", "-f", "-"], timeoutMilliseconds=5000, stdinData=nft4Lan);
+			Expect.isTrue(chkNft.ok(), f"nft -c validates IPv4+LAN nftables ruleset: {chkNft.stderr()}");
+		}
+	}
+
+	// 4. Honest UI contract: NEVER report armed/ON unless verified == true
+	KillSwitchStatus unverifiedHelper = KillSwitchStatus.helperRequired("pf", "Requires privileged pf helper");
+	KillSwitchPresentation presFail = KillSwitchPresentation.fromStatus(unverifiedHelper, true);
+	Expect.isFalse(presFail.showArmedBadge, "unprivileged kill switch never shows armed badge");
+	Expect.isTrue(presFail.showWarningBadge, "unprivileged desired kill switch shows amber warning badge");
+	Expect.strEq(presFail.toggleText, "OFF", "unprivileged kill switch toggle never shows ON");
+	Expect.isFalse(presFail.disconnectedSubtitle.toLower().contains("armed"), "unprivileged subtitle never claims armed");
+	Expect.isFalse(presFail.settingsSubtitle.toLower().contains("armed"), "unprivileged settings never claims armed");
+	Expect.contains(presFail.settingsSubtitle, "Helper Required (Off)", "unprivileged settings shows honest Helper Required status");
+
+	// Even a misconstructed ARMED status with verified=false MUST NOT render armed!
+	KillSwitchStatus forgedUnverified = KillSwitchStatus(KILL_SWITCH_ARMED, false, false, "pf", "unverified");
+	Expect.isFalse(forgedUnverified.isArmed(), "isArmed() refuses verified=false");
+	KillSwitchPresentation presForged = KillSwitchPresentation.fromStatus(forgedUnverified, true);
+	Expect.isFalse(presForged.showArmedBadge, "unverified status never renders armed badge");
+	Expect.strEq(presForged.toggleText, "OFF", "unverified status never renders ON");
+
+	// Verified active status DOES render armed/ON
+	KillSwitchStatus verifiedActive = KillSwitchStatus.armed("nftables", "Active via nftables");
+	Expect.isTrue(verifiedActive.isArmed(), "verified active status reports isArmed() == true");
+	KillSwitchPresentation presArmed = KillSwitchPresentation.fromStatus(verifiedActive, true);
+	Expect.isTrue(presArmed.showArmedBadge, "verified active shows armed badge");
+	Expect.isFalse(presArmed.showWarningBadge, "verified active hides warning badge");
+	Expect.strEq(presArmed.toggleText, "ON", "verified active toggle shows ON");
+	Expect.contains(presArmed.disconnectedSubtitle, "Kill Switch armed", "verified active subtitle reports Kill Switch armed");
+
+	// Live unprivileged probe must NEVER falsely claim armed
+	if (!Platform.isRoot() && SystemKillSwitch.resolveLinuxHelper() == null && SystemKillSwitch.resolveMacOSHelper() == null) {
+		KillSwitchStatus live = SystemKillSwitch().status();
+		Expect.isFalse(live.isArmed(), "unprivileged live SystemKillSwitch.status() never falsely reports armed");
+	}
+}
+
+void testTunnelKeyHygieneAndPortability() {
+	var dir = TestDir();
+	try {
+		// Runtime directory validation: rejects /tmp, relative paths, and symlinks
+		bool refusedTmp = false;
+		try { TunnelSecretFile.preparePrivateRuntimeDir("/tmp"); }
+		catch (string ignored) { refusedTmp = true; }
+		Expect.isTrue(refusedTmp, "refuses shared /tmp as private runtime dir");
+
+		bool refusedRel = false;
+		try { TunnelSecretFile.preparePrivateRuntimeDir("relative/vpn"); }
+		catch (string ignored) { refusedRel = true; }
+		Expect.isTrue(refusedRel, "refuses relative runtime dir");
+
+		string realDir = dir.join("real-runtime");
+		string linkDir = dir.join("link-runtime");
+		FileSystem.mkdirp(realDir, 0o700);
+		Expect.intEq(FileSystem.symlink(realDir, linkDir), 0, "creates symlink test fixture");
+		bool refusedLink = false;
+		try { TunnelSecretFile.preparePrivateRuntimeDir(linkDir); }
+		catch (string ignored) { refusedLink = true; }
+		Expect.isTrue(refusedLink, "refuses symlink runtime directory");
+
+		// Enforces 0o700 and owner UID even if pre-existing dir had looser mode
+		string looseDir = dir.join("loose-runtime");
+		FileSystem.mkdirp(looseDir, 0o755);
+		FileSystem.chmod(looseDir, 0o755);
+		TunnelSecretFile.preparePrivateRuntimeDir(looseDir);
+		FileStatus stDir = FileSystem.stat(looseDir);
+		Expect.intEq(stDir.permissions(), 0o700, "tightens runtime directory to 0o700");
+		Expect.intEq(stDir.uid, Platform.euid(), "runtime directory owned by current UID");
+
+		// Private config write (0o600) + in-place secure zeroing + removal
+		string secretKey = "CANARY_WIREGUARD_PRIVATE_KEY_ZEROIZE_ME_777=";
+		string confContent = f"[Interface]\nPrivateKey = {secretKey}\nAddress = 10.100.0.2/24\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = pubkey123\nPresharedKey = CANARY_PSK_888=\nEndpoint = 203.0.113.10:51820\nAllowedIPs = 0.0.0.0/0\n";
+		string secretPath = TunnelSecretFile.writePrivateConfig(looseDir, "vpn.conf", confContent);
+		FileStatus stFile = FileSystem.stat(secretPath);
+		Expect.intEq(stFile.permissions(), 0o600, "staged config has strict 0o600 permissions");
+		Expect.intEq(stFile.uid, Platform.euid(), "staged config owned by current UID");
+
+		// Verify secureZeroFile actually overwrites all file bytes with 0x00 before unlink
+		TunnelSecretFile.secureZeroFile(secretPath);
+		Bytes wiped = FileSystem.readBytes(secretPath);
+		Expect.isTrue(wiped.length > 0, "zeroed file preserves byte length prior to unlink");
+		bool allZero = true;
+		for (int i = 0; i < wiped.length; i++) {
+			if (wiped.get(i) != 0) { allZero = false; break; }
+		}
+		Expect.isTrue(allZero, "secureZeroFile overwrites every secret byte with zero");
+		TunnelSecretFile.secureZeroAndRemove(secretPath);
+		Expect.isFalse(FileSystem.exists(secretPath), "secureZeroAndRemove unlinks secret file");
+
+		// Secret-free teardown config strips PrivateKey and PresharedKey while keeping routes/DNS
+		string sanitized = TunnelSecretFile.stripSecretsForTeardown(confContent);
+		Expect.isFalse(sanitized.contains(secretKey), "teardown config never contains PrivateKey");
+		Expect.isFalse(sanitized.contains("CANARY_PSK_888="), "teardown config never contains PresharedKey");
+		Expect.contains(sanitized, "Address = 10.100.0.2/24", "teardown config keeps Address");
+		Expect.contains(sanitized, "DNS = 1.1.1.1", "teardown config keeps DNS");
+		Expect.contains(sanitized, "AllowedIPs = 0.0.0.0/0", "teardown config keeps AllowedIPs");
+
+		// macOS never defaults to Linux /run/vpn or nmcli
+		string resolvedDir = TunnelSecretFile.resolveRuntimeDir();
+		Expect.isFalse(TunnelSecretFile.isUnsafeSharedRoot(resolvedDir), "resolved runtime dir is never a shared temp root");
+		if (Platform.isMacOS()) {
+			Expect.isFalse(resolvedDir.startsWith("/run/"), "macOS runtime dir never hardcodes /run/vpn");
+			Expect.isTrue(Tunnel().activeBackend() != TUNNEL_BACKEND_NMCLI, "macOS never selects Linux nmcli backend");
+		}
+	} finally { dir.cleanup(); }
+}
+
+void testSiblingExecutableResolution() {
+	var dir = TestDir();
+	try {
+		string binDir = dir.join("app bin");
+		FileSystem.mkdirp(binDir, 0o700);
+		string fakeVpn = PathTools.join(binDir, "vpn");
+		string fakeTray = PathTools.join(binDir, "vpn-tray");
+		FileSystem.writeText(fakeVpn, "#!/bin/sh\n");
+		FileSystem.writeText(fakeTray, "#!/bin/sh\n");
+
+		string resolved = VpnExecutable.resolveSiblingVpn(fakeTray, "");
+		Expect.strEq(resolved, PathTools.absolute(fakeVpn), "resolves sibling vpn binary next to vpn-tray");
+		Expect.isTrue(PathTools.isAbsolute(resolved), "resolved sibling vpn binary is absolute");
+
+		string pinnedDir = dir.join("pinned");
+		FileSystem.mkdirp(pinnedDir, 0o700);
+		string pinnedVpn = PathTools.join(pinnedDir, "vpn");
+		FileSystem.writeText(pinnedVpn, "#!/bin/sh\n");
+		string pinnedResolved = VpnExecutable.resolveSiblingVpn(fakeTray, pinnedVpn);
+		Expect.strEq(pinnedResolved, PathTools.absolute(pinnedVpn), "honors explicit VPN_BIN store path pin");
+
+		string toggleCmd = VpnExecutable.trayCommand(resolved, "toggle");
+		Expect.isTrue(toggleCmd.endsWith(" toggle"), "formats subcommand after quoted binary");
+		Expect.isTrue(toggleCmd.startsWith("'"), "quotes paths containing spaces safely");
+	} finally { dir.cleanup(); }
 }
 
 int main() {
 	testSettings();
 	testProfileParsing();
 	testErrorNormalizationAndUptime();
-	testShieldIcons();
-	print("PASS: settings, kill switch, WireGuard profile parser, error normalizer, uptime formatter, SDF shield badges, SymbolRasterizer glyphs, and SystemTray.isAvailable()");
+	testShieldIconsAndBackingScale();
+	testKillSwitchRulesAndHonestUiContract();
+	testTunnelKeyHygieneAndPortability();
+	testSiblingExecutableResolution();
+	print("PASS: settings, persisted uptime, WireGuard profile parser, error normalizer, dynamic backingScale icons, nftables/pf Kill Switch rules & honest UI contract, private key hygiene, and sibling binary resolution");
 	return 0;
 }

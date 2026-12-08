@@ -1,0 +1,104 @@
+import Library.Core.Collections.Vector;
+import Library.System.Platform;
+import Library.System.Terminal.Console;
+
+import ./KillSwitch.btrc;
+
+string helperUsage() { return "vpn-killswitch status\n" + "vpn-killswitch enable --interface <iface> [--endpoint <ip>:<port>] [--allow-lan]\n" + "vpn-killswitch disable\n" + "vpn-killswitch print-rules --interface <iface> [--endpoint <ip>:<port>] [--allow-lan]"; }
+
+// Parses strictly validated arguments for enable/print-rules.
+// Privileged execution NEVER performs DNS lookup or accepts raw firewall rule text.
+KillSwitchRuleSpec parseRuleArgs(Vector<string> args) {
+	string iface = "";
+	string endpointRaw = "";
+	bool allowLan = false;
+	for (int i = 1; i < args.length; i++) {
+		string flag = args.get(i);
+		if (flag == "--interface") {
+			if (i + 1 >= args.length) { throw "Missing value for --interface"; }
+			i++;
+			iface = args.get(i);
+		} else if (flag == "--endpoint") {
+			if (i + 1 >= args.length) { throw "Missing value for --endpoint"; }
+			i++;
+			endpointRaw = args.get(i);
+		} else if (flag == "--allow-lan") {
+			allowLan = true;
+		} else {
+			throw f"Unknown argument: {flag}";
+		}
+	}
+	if (iface.isEmpty()) { throw "--interface is required"; }
+	KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(iface, endpointRaw, allowLan, false);
+	if (!endpointRaw.isEmpty() && !spec.hasEndpoint()) {
+		throw f"Invalid --endpoint literal (expected IPv4:port or [IPv6]:port): '{endpointRaw}'";
+	}
+	spec.validate();
+	return spec;
+}
+
+int main(Vector<string> args) {
+	try {
+		if (args.length == 0 || args.get(0) == "--help" || args.get(0) == "help") {
+			print(helperUsage());
+			return 0;
+		}
+		string cmd = args.get(0);
+		if (cmd == "status") {
+			KillSwitchStatus st = Platform.isLinux() ? SystemKillSwitch.verifyNftablesDirect() : (Platform.isMacOS() ? SystemKillSwitch.verifyPfDirect() : KillSwitchStatus.helperRequired("unsupported", "Unsupported platform"));
+			if (st.isArmed()) {
+				print("active");
+				return 0;
+			}
+			if (st.state == KILL_SWITCH_OFF) {
+				print("inactive");
+				return 3;
+			}
+			Console.error(f"vpn-killswitch: {st.detail}");
+			return 1;
+		}
+		if (cmd == "enable") {
+			KillSwitchRuleSpec spec = parseRuleArgs(args);
+			if (Platform.isLinux()) {
+				SystemKillSwitch.enableNftablesDirect(spec);
+				print("active");
+				return 0;
+			}
+			if (Platform.isMacOS()) {
+				SystemKillSwitch.enablePfDirect(spec);
+				print("active");
+				return 0;
+			}
+			Console.error("vpn-killswitch: unsupported platform");
+			return 1;
+		}
+		if (cmd == "disable") {
+			if (Platform.isLinux()) {
+				SystemKillSwitch.disableNftablesDirect();
+				print("inactive");
+				return 0;
+			}
+			if (Platform.isMacOS()) {
+				SystemKillSwitch.disablePfDirect();
+				print("inactive");
+				return 0;
+			}
+			Console.error("vpn-killswitch: unsupported platform");
+			return 1;
+		}
+		if (cmd == "print-rules") {
+			KillSwitchRuleSpec spec = parseRuleArgs(args);
+			if (Platform.isMacOS()) {
+				print(KillSwitchRuleGenerator.renderPf(spec));
+			} else {
+				print(KillSwitchRuleGenerator.renderNftables(spec));
+			}
+			return 0;
+		}
+		Console.error(helperUsage());
+		return 2;
+	} catch (string error) {
+		Console.error(f"vpn-killswitch: {error}");
+		return 1;
+	}
+}

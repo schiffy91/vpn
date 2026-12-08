@@ -1,13 +1,16 @@
+import Library.Core.Time.DateTime;
 import Library.Interop.Callback;
 import Library.System.Terminal.Console;
 import Library.UI.Native;
 import Library.UI.Native.IFilePicker;
 
+import ./KillSwitch.btrc;
+import ./Profile.btrc;
 import ./Settings.btrc;
 import ./Tunnel.btrc;
 import ./Window.btrc;
 
-string usage() { return "vpn                the window\n" + "vpn status         connected, connecting or disconnected\n" + "vpn connect        bring the tunnel up from the chosen file\n" + "vpn disconnect     take it down\n" + "vpn toggle         the other of the two\n" + "vpn choose [FILE]  remember FILE as the WireGuard file; without FILE, ask with a file chooser"; }
+string usage() { return "vpn                the window\n" + "vpn status         connected, connecting or disconnected\n" + "vpn connect        bring the tunnel up from the chosen file\n" + "vpn disconnect     take it down\n" + "vpn toggle         the other of the two\n" + "vpn choose [FILE]  remember FILE as the WireGuard file; without FILE, ask with a file chooser\n" + "vpn killswitch [status|on|off]  inspect or toggle the OS firewall Kill Switch"; }
 
 // The desktop's own file chooser. "" when it was closed without a choice.
 string ask() {
@@ -22,13 +25,13 @@ string ask() {
 	}
 }
 
-void window(Settings settings, Tunnel tunnel) {
+void window(Settings settings, Tunnel tunnel, SystemKillSwitch killSwitch) {
 	GUI.setAppName("VPN");
 	GUI.initialize();
 	var actions = CallbackScope();
 	VpnWindow? shown = null;
 	try {
-		VpnWindow current = VpnWindow(settings, tunnel, actions);
+		VpnWindow current = VpnWindow(settings, tunnel, actions, killSwitch);
 		shown = current;
 		current.open();
 		GUI.run();
@@ -39,24 +42,66 @@ void window(Settings settings, Tunnel tunnel) {
 	}
 }
 
+void connectWithState(Settings settings, Tunnel tunnel, SystemKillSwitch killSwitch) {
+	string file = settings.file();
+	KillSwitchStatus ks = killSwitch.status();
+	if (ks.isArmed() && !file.isEmpty()) {
+		WireGuardProfile prof = WireGuardProfile.fromFile(file);
+		KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(tunnel.interfaceName(), prof.endpoint, false, true);
+		killSwitch.enable(spec);
+	}
+	tunnel.connect(file);
+	settings.setConnectedSince(DateTime.nowUtc().toUnix());
+}
+
+void disconnectWithState(Settings settings, Tunnel tunnel) {
+	tunnel.disconnect();
+	settings.clearConnectedSince();
+}
+
 int main(Vector<string> args) {
 	try {
 		var settings = Settings.standard();
 		var tunnel = Tunnel();
+		var killSwitch = SystemKillSwitch();
 		string command = args.length == 0 ? "window" : args.get(0);
-		if (command == "window") { window(settings, tunnel); }
+		if (command == "window") { window(settings, tunnel, killSwitch); }
 		else if (command == "status") {
 			TunnelState state = tunnel.state();
 			print(state == TUNNEL_UP ? "connected" : state == TUNNEL_STARTING ? "connecting" : "disconnected");
 		}
-		else if (command == "connect") { tunnel.connect(settings.file()); }
-		else if (command == "disconnect") { tunnel.disconnect(); }
+		else if (command == "connect") { connectWithState(settings, tunnel, killSwitch); }
+		else if (command == "disconnect") { disconnectWithState(settings, tunnel); }
 		else if (command == "toggle") {
-			if (tunnel.state() == TUNNEL_DOWN) { tunnel.connect(settings.file()); } else { tunnel.disconnect(); }
+			if (tunnel.state() == TUNNEL_DOWN) { connectWithState(settings, tunnel, killSwitch); }
+			else { disconnectWithState(settings, tunnel); }
 		}
 		else if (command == "choose") {
 			string file = args.length > 1 ? args.get(1) : ask();
 			if (!file.isEmpty()) { settings.choose(file); }
+		}
+		else if (command == "killswitch") {
+			string sub = args.length > 1 ? args.get(1) : "status";
+			if (sub == "status") {
+				KillSwitchStatus ks = killSwitch.status();
+				if (ks.isArmed()) { print(f"armed ({ks.backend})"); }
+				else if (ks.needsHelper()) { print(f"helper-required ({ks.backend}): {ks.detail}"); }
+				else { print(f"off ({ks.backend})"); }
+			} else if (sub == "on") {
+				WireGuardProfile prof = WireGuardProfile.fromFile(settings.file());
+				KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(tunnel.interfaceName(), prof.endpoint, false, true);
+				KillSwitchStatus ks = killSwitch.enable(spec);
+				if (!ks.isArmed()) { throw ks.detail; }
+				settings.setKillSwitch(true);
+				print(f"armed ({ks.backend})");
+			} else if (sub == "off") {
+				killSwitch.disable();
+				settings.setKillSwitch(false);
+				print("off");
+			} else {
+				Console.error(usage());
+				return 2;
+			}
 		}
 		else if (command == "--help" || command == "help") { print(usage()); }
 		else { Console.error(usage()); return 2; }

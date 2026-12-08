@@ -1,55 +1,445 @@
+import Library.Core.Bytes;
+import Library.Core.Collections.Vector;
+import Library.Core.Text.StringBuilder;
+import Library.Core.Text.Strings;
 import Library.System.FileSystem;
+import Library.System.FileSystem.ApplicationDirectories;
 import Library.System.FileSystem.IO;
 import Library.System.Platform;
 import Library.System.Process;
 
 enum TunnelState { TUNNEL_DOWN, TUNNEL_STARTING, TUNNEL_UP };
 
+enum TunnelBackendKind {
+	TUNNEL_BACKEND_NMCLI,
+	TUNNEL_BACKEND_WG_QUICK,
+	TUNNEL_BACKEND_SCUTIL
+};
+
 interface ITunnel {
 	TunnelState state();
+	string interfaceName();
 	void connect(string file);
 	void disconnect();
 }
 
-// The tunnel is a NetworkManager profile that exists only while it is wanted. Connecting reads the owner's
-// WireGuard file into a profile kept in memory, never under /etc; disconnecting deletes the profile.
-class Tunnel implements ITunnel {
-	private string profile;  // the profile's name, and its interface's
-
-	public Tunnel(string profile = "vpn") { self.profile = profile; }
-
-	private ExecResult nmcli(Vector<string> arguments) { return ChildProcess.run("nmcli", arguments, timeoutMilliseconds=45000); }
-
-	public TunnelState state() {
-		ExecResult shown = self.nmcli(["-g", "GENERAL.STATE", "connection", "show", self.profile]);
-		if (!shown.ok()) { return TUNNEL_DOWN; }
-		string state = shown.trimmed();
-		if (state == "activated") { return TUNNEL_UP; }
-		return state == "activating" ? TUNNEL_STARTING : TUNNEL_DOWN;
+// Manages verified 0o700 owner-only runtime directories and 0o600 secret config files
+// that are securely zeroed before unlinking. Never writes raw keys to world-shared /tmp paths.
+class TunnelSecretFile {
+	class bool isUnsafeSharedRoot(string path) {
+		if (path.isEmpty()) { return true; }
+		string cleaned = path;
+		while (cleaned.length > 1 && cleaned.endsWith("/")) {
+			cleaned = cleaned.substring(0, cleaned.length - 1);
+		}
+		return cleaned == "/" || cleaned == "/tmp" || cleaned == "/var/tmp" || cleaned == "/private/tmp" || cleaned == "/private/var/tmp";
 	}
 
-	// nmcli names the profile and its interface after the file it reads, so it reads a copy with that name.
-	// The copy holds the key: it is the user's alone and is gone once NetworkManager has read it.
-	private ExecResult read(string file) {
-		string directory = PathTools.join(Environment.get("XDG_RUNTIME_DIR", "/run"), "vpn");
-		string copy = PathTools.join(directory, self.profile + ".conf");
-		if (FileSystem.mkdirp(directory, 0o700) != 0 || !FileSystem.writeAtomic(copy, Path.readAll(file), 0o600)) { throw f"Cannot write {copy}"; }
-		try { return self.nmcli(["connection", "import", "--temporary", "type", "wireguard", "file", copy]); }
-		finally { FileSystem.removeFile(copy); }
+	// Resolves a private per-user runtime directory for transient WireGuard staging files.
+	// Linux: $XDG_RUNTIME_DIR/vpn -> /run/vpn (root only) -> $XDG_STATE_HOME/vpn/runtime.
+	// macOS: $VPN_RUNTIME_DIR (if explicitly set) -> ~/Library/Caches/vpn/runtime (excluded from backups).
+	class string resolveRuntimeDir(string overrideDir = "") {
+		if (!overrideDir.isEmpty()) {
+			if (!PathTools.isAbsolute(overrideDir) || TunnelSecretFile.isUnsafeSharedRoot(overrideDir)) {
+				throw f"Refusing insecure runtime directory: {overrideDir}";
+			}
+			return overrideDir;
+		}
+		string envRuntime = Environment.get("VPN_RUNTIME_DIR", "");
+		if (!envRuntime.isEmpty() && PathTools.isAbsolute(envRuntime) && !TunnelSecretFile.isUnsafeSharedRoot(envRuntime)) {
+			return envRuntime;
+		}
+		if (Platform.isLinux()) {
+			string xdg = Environment.get("XDG_RUNTIME_DIR", "");
+			if (!xdg.isEmpty() && PathTools.isAbsolute(xdg) && !TunnelSecretFile.isUnsafeSharedRoot(xdg)) {
+				return PathTools.join(xdg, "vpn");
+			}
+			if (Platform.isRoot()) {
+				return "/run/vpn";
+			}
+			var roots = ApplicationDirectories.resolveStandard();
+			if (roots.ok()) {
+				return PathTools.join(PathTools.join(roots.value().stateRoot(), "vpn"), "runtime");
+			}
+			throw "Cannot resolve a private runtime directory (XDG_RUNTIME_DIR and HOME are unset)";
+		}
+		if (Platform.isApple()) {
+			var roots = ApplicationDirectories.resolveStandard();
+			if (roots.ok()) {
+				return PathTools.join(PathTools.join(roots.value().cacheRoot(), "vpn"), "runtime");
+			}
+			throw "Cannot resolve a private macOS runtime directory (HOME is unset)";
+		}
+		var fallback = ApplicationDirectories.resolveStandard();
+		if (fallback.ok()) {
+			return PathTools.join(PathTools.join(fallback.value().cacheRoot(), "vpn"), "runtime");
+		}
+		throw "Cannot resolve a private runtime directory";
+	}
+
+	// Creates (if absent) and verifies that `directory` is a real non-symlink directory
+	// owned by the current effective UID with mode 0o700 (zero group/other permissions).
+	class void preparePrivateRuntimeDir(string directory) {
+		if (directory.isEmpty() || !PathTools.isAbsolute(directory) || TunnelSecretFile.isUnsafeSharedRoot(directory)) {
+			throw f"Refusing insecure runtime directory: {directory}";
+		}
+		FileStatus pre = FileSystem.stat(directory);
+		if (pre.isSymlink()) {
+			throw f"Refusing symlink runtime directory: {directory}";
+		}
+		if (pre.exists() && !pre.isDir()) {
+			throw f"Runtime path is not a directory: {directory}";
+		}
+		if (pre.exists() && pre.uid != Platform.euid()) {
+			throw f"Runtime directory {directory} is not owned by the current user";
+		}
+		if (!pre.exists()) {
+			string parent = PathTools.dirname(directory);
+			if (!parent.isEmpty() && !FileSystem.isDir(parent)) {
+				if (FileSystem.mkdirp(parent, 0o700) != 0) {
+					throw f"Cannot create runtime parent directory {parent}";
+				}
+			}
+			if (FileSystem.mkdir(directory, 0o700) != 0 && !FileSystem.isDir(directory)) {
+				throw f"Cannot create private runtime directory {directory}";
+			}
+		}
+		if (FileSystem.chmod(directory, 0o700) != 0) {
+			throw f"Cannot enforce 0700 permissions on {directory}";
+		}
+		FileStatus verified = FileSystem.stat(directory);
+		if (!verified.exists() || !verified.isDir() || verified.isSymlink()) {
+			throw f"Runtime directory verification failed for {directory}";
+		}
+		if (verified.uid != Platform.euid()) {
+			throw f"Runtime directory {directory} failed UID ownership check";
+		}
+		if ((verified.permissions() & 0o077) != 0) {
+			throw f"Runtime directory {directory} has overly broad permissions";
+		}
+	}
+
+	// Atomically writes a private 0o600 file inside a verified 0o700 owner-only directory.
+	class string writePrivateConfig(string directory, string filename, string content) {
+		if (filename.isEmpty() || filename.contains("/") || filename.contains("\\") || filename == "." || filename == "..") {
+			throw f"Invalid runtime config filename: {filename}";
+		}
+		TunnelSecretFile.preparePrivateRuntimeDir(directory);
+		string target = PathTools.join(directory, filename);
+		FileStatus existing = FileSystem.stat(target);
+		if (existing.isSymlink()) {
+			throw f"Refusing symlink secret config path: {target}";
+		}
+		if (!FileSystem.writeAtomic(target, content, 0o600)) {
+			throw f"Cannot write {target}";
+		}
+		FileStatus written = FileSystem.stat(target);
+		if (!written.exists() || !written.isFile() || written.isSymlink() || written.uid != Platform.euid() || written.permissions() != 0o600) {
+			TunnelSecretFile.secureZeroAndRemove(target);
+			throw f"Secret file permission verification failed for {target}";
+		}
+		return target;
+	}
+
+	// Overwrites a regular file in-place with zero bytes and flushes to disk without unlinking.
+	class void secureZeroFile(string path) {
+		if (path.isEmpty()) { return; }
+		FileStatus st = FileSystem.stat(path);
+		if (!st.exists() || st.isSymlink() || !st.isFile()) { return; }
+		long long rawSize = st.size;
+		if (rawSize <= 0LL) { return; }
+		int zeroLen = rawSize > 16777216LL ? 16777216 : (int)rawSize;
+		File handle = File(path, "r+b");
+		if (!handle.ok()) { return; }
+		Bytes zeros = Bytes.zeros(zeroLen);
+		handle.writeBytes(zeros);
+		handle.flush();
+		handle.close();
+	}
+
+	// Securely zeroes file bytes in-place before unlinking. Never follows symlinks.
+	class void secureZeroAndRemove(string path) {
+		if (path.isEmpty()) { return; }
+		FileStatus st = FileSystem.stat(path);
+		if (st.isSymlink()) {
+			FileSystem.removeFile(path);
+			return;
+		}
+		if (st.exists() && st.isFile()) {
+			TunnelSecretFile.secureZeroFile(path);
+		}
+		FileSystem.removeFile(path);
+	}
+
+	// Produces a secret-free teardown config for `wg-quick down` by stripping PrivateKey and PresharedKey lines.
+	class string stripSecretsForTeardown(string configText) {
+		var sb = StringBuilder();
+		Vector<string> lines = Strings.split(configText, "\n");
+		for rawLine in lines {
+			string trimmed = rawLine.trim();
+			int eq = trimmed.indexOf("=");
+			if (eq > 0) {
+				string key = trimmed.substring(0, eq).trim().toLower();
+				if (key == "privatekey" || key == "presharedkey") {
+					continue;
+				}
+			}
+			sb.append(rawLine);
+			sb.append("\n");
+		}
+		return sb.toString();
+	}
+}
+
+// Cross-platform WireGuard tunnel provider:
+// - Linux: NetworkManager (`nmcli --temporary`) when available, with `wg-quick` fallback.
+// - macOS: `scutil` (if a matching NetworkExtension service exists) or `wg-quick` + `wireguard-go`.
+// Transient copies containing PrivateKey are written strictly to verified 0o700/0o600 private paths
+// and securely zeroed + unlinked immediately after import/startup and on disconnect.
+class Tunnel implements ITunnel {
+	private string profile;
+	private string runtimeDirOverride;
+
+	public Tunnel(string profile = "vpn", string runtimeDirOverride = "") {
+		self.profile = profile;
+		self.runtimeDirOverride = runtimeDirOverride;
+	}
+
+	private string nmcliExecutable() {
+		string pinned = Environment.get("VPN_NMCLI_BIN", "");
+		if (!pinned.isEmpty() && FileSystem.isFile(pinned)) { return pinned; }
+		string? found = Process.findExecutable("nmcli");
+		return found != null ? found : "";
+	}
+
+	private string resolveMacOSTool(string name) {
+		string? found = Process.findExecutable(name);
+		if (found != null && !found.isEmpty()) { return found; }
+		Vector<string> candidates = [
+			f"/opt/homebrew/bin/{name}",
+			f"/usr/local/bin/{name}",
+			f"/run/current-system/sw/bin/{name}",
+			f"/usr/sbin/{name}",
+			f"/sbin/{name}"
+		];
+		for candidate in candidates {
+			if (FileSystem.isFile(candidate)) { return candidate; }
+		}
+		return "";
+	}
+
+	private Vector<string> macosToolEnv() {
+		string currentPath = Environment.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+		string extended = f"/opt/homebrew/bin:/usr/local/bin:/run/current-system/sw/bin:{currentPath}:/usr/sbin:/sbin";
+		return [f"PATH={extended}"];
+	}
+
+	private bool hasMacOSScutilService() {
+		if (!Platform.isMacOS() || !FileSystem.isFile("/usr/sbin/scutil")) { return false; }
+		ExecResult res = ChildProcess.run("/usr/sbin/scutil", ["--nc", "list"], timeoutMilliseconds=5000);
+		if (!res.ok()) { return false; }
+		string needle = f"\"{self.profile}\"";
+		return res.stdout().contains(needle);
+	}
+
+	public TunnelBackendKind activeBackend() {
+		if (Platform.isLinux()) {
+			return !self.nmcliExecutable().isEmpty() ? TUNNEL_BACKEND_NMCLI : TUNNEL_BACKEND_WG_QUICK;
+		}
+		if (Platform.isMacOS()) {
+			return self.hasMacOSScutilService() ? TUNNEL_BACKEND_SCUTIL : TUNNEL_BACKEND_WG_QUICK;
+		}
+		return TUNNEL_BACKEND_WG_QUICK;
+	}
+
+	private string runtimeDir() { return TunnelSecretFile.resolveRuntimeDir(self.runtimeDirOverride); }
+
+	private string stagedConfigPath(string directory) { return PathTools.join(directory, f"{self.profile}.conf"); }
+
+	private string teardownDir(string directory) { return PathTools.join(directory, "teardown"); }
+
+	private string teardownConfigPath(string directory) { return PathTools.join(self.teardownDir(directory), f"{self.profile}.conf"); }
+
+	private ExecResult nmcli(Vector<string> arguments) {
+		string bin = self.nmcliExecutable();
+		if (bin.isEmpty()) { return ChildProcess.failure("nmcli", "nmcli is not installed"); }
+		return ChildProcess.run(bin, arguments, timeoutMilliseconds=45000);
+	}
+
+	private string macosActiveUtunInterface() {
+		string nameFile = f"/var/run/wireguard/{self.profile}.name";
+		if (FileSystem.isFile(nameFile)) {
+			try {
+				string iface = Path.readAll(nameFile).trim();
+				if (!iface.isEmpty()) { return iface; }
+			} catch (string ignored) {}
+		}
+		string wg = self.resolveMacOSTool("wg");
+		if (!wg.isEmpty()) {
+			ExecResult res = ChildProcess.run(wg, ["show", "interfaces"], environment=self.macosToolEnv(), timeoutMilliseconds=5000);
+			if (res.ok()) {
+				string trimmed = res.trimmed();
+				if (!trimmed.isEmpty()) {
+					Vector<string> parts = Strings.split(trimmed, " ");
+					if (parts.length > 0 && !parts.get(0).trim().isEmpty()) {
+						return parts.get(0).trim();
+					}
+				}
+			}
+		}
+		return "";
+	}
+
+	public string interfaceName() {
+		if (Platform.isMacOS()) {
+			string active = self.macosActiveUtunInterface();
+			return active.isEmpty() ? "utun" : active;
+		}
+		return self.profile;
+	}
+
+	public TunnelState state() {
+		TunnelBackendKind backend = self.activeBackend();
+		if (backend == TUNNEL_BACKEND_NMCLI) {
+			ExecResult shown = self.nmcli(["-g", "GENERAL.STATE", "connection", "show", self.profile]);
+			if (!shown.ok()) { return TUNNEL_DOWN; }
+			string statusText = shown.trimmed();
+			if (statusText == "activated") { return TUNNEL_UP; }
+			return statusText == "activating" ? TUNNEL_STARTING : TUNNEL_DOWN;
+		}
+		if (backend == TUNNEL_BACKEND_SCUTIL) {
+			ExecResult shown = ChildProcess.run("/usr/sbin/scutil", ["--nc", "status", self.profile], timeoutMilliseconds=5000);
+			if (!shown.ok()) { return TUNNEL_DOWN; }
+			Vector<string> lines = Strings.split(shown.stdout(), "\n");
+			string first = lines.length > 0 ? lines.get(0).trim().toLower() : "";
+			if (first == "connected") { return TUNNEL_UP; }
+			if (first == "connecting") { return TUNNEL_STARTING; }
+			return TUNNEL_DOWN;
+		}
+		if (Platform.isMacOS()) {
+			string iface = self.macosActiveUtunInterface();
+			if (iface.isEmpty()) { return TUNNEL_DOWN; }
+			string sockPath = f"/var/run/wireguard/{iface}.sock";
+			if (FileSystem.exists(sockPath)) { return TUNNEL_UP; }
+			ExecResult ifc = ChildProcess.run("/sbin/ifconfig", [iface], timeoutMilliseconds=5000);
+			if (ifc.ok() && ifc.stdout().contains("UP")) { return TUNNEL_UP; }
+			return TUNNEL_DOWN;
+		}
+		// Linux wg-quick fallback
+		string? wg = Process.findExecutable("wg");
+		if (wg != null) {
+			ExecResult shown = ChildProcess.run(wg, ["show", self.profile], timeoutMilliseconds=5000);
+			if (shown.ok()) { return TUNNEL_UP; }
+		}
+		string? ip = Process.findExecutable("ip");
+		if (ip != null) {
+			ExecResult link = ChildProcess.run(ip, ["link", "show", self.profile], timeoutMilliseconds=5000);
+			if (link.ok()) { return TUNNEL_UP; }
+		}
+		return TUNNEL_DOWN;
+	}
+
+	// Imports a staged 0o600 copy into NetworkManager memory and immediately zeroes + unlinks the copy.
+	private ExecResult importNmcli(string file) {
+		string dir = self.runtimeDir();
+		string staged = TunnelSecretFile.writePrivateConfig(dir, f"{self.profile}.conf", Path.readAll(file));
+		try {
+			return self.nmcli(["connection", "import", "--temporary", "type", "wireguard", "file", staged]);
+		} finally {
+			TunnelSecretFile.secureZeroAndRemove(staged);
+		}
+	}
+
+	private void connectWgQuick(string file) {
+		string wgQuick = Platform.isMacOS() ? self.resolveMacOSTool("wg-quick") : (Process.findExecutable("wg-quick") ?? "");
+		if (wgQuick.isEmpty()) {
+			if (Platform.isMacOS()) {
+				throw "WireGuard tools (wg-quick / wireguard-go) are not installed on macOS. Install with 'brew install wireguard-tools' or configure a macOS WireGuard tunnel.";
+			}
+			throw "Neither NetworkManager (nmcli) nor wg-quick is installed.";
+		}
+		string rawContent = Path.readAll(file);
+		string dir = self.runtimeDir();
+		string staged = TunnelSecretFile.writePrivateConfig(dir, f"{self.profile}.conf", rawContent);
+		ExecResult raised = ChildProcess.failure(wgQuick, "not executed");
+		try {
+			if (Platform.isMacOS()) {
+				raised = ChildProcess.run(wgQuick, ["up", staged], environment=self.macosToolEnv(), timeoutMilliseconds=45000);
+			} else {
+				raised = ChildProcess.run(wgQuick, ["up", staged], timeoutMilliseconds=45000);
+			}
+		} finally {
+			// Immediately zero and remove the copy holding PrivateKey on both success and failure.
+			TunnelSecretFile.secureZeroAndRemove(staged);
+		}
+		if (!raised.ok()) {
+			string err = raised.stderr().trim();
+			if (err.isEmpty()) { err = raised.stdout().trim(); }
+			throw f"The tunnel did not come up: {err}";
+		}
+		// Keep a secret-free teardown config (PrivateKey & PresharedKey stripped) named `<profile>.conf`
+		// under a private `teardown/` subdir so `wg-quick down` matches the exact interface name.
+		string sanitized = TunnelSecretFile.stripSecretsForTeardown(rawContent);
+		TunnelSecretFile.writePrivateConfig(self.teardownDir(dir), f"{self.profile}.conf", sanitized);
 	}
 
 	public void connect(string file) {
 		if (file.isEmpty()) { throw "Choose a WireGuard file first"; }
 		if (!FileSystem.isFile(file)) { throw f"{file} is not there"; }
 		self.disconnect();
-		ExecResult taken = self.read(file);
-		if (!taken.ok()) { throw f"NetworkManager did not take {file}: {taken.stderr().trim()}"; }
-		ExecResult raised = self.nmcli(["connection", "up", self.profile]);
-		if (!raised.ok()) {
-			self.disconnect();
-			throw f"The tunnel did not come up: {raised.stderr().trim()}";
+		TunnelBackendKind backend = self.activeBackend();
+		if (backend == TUNNEL_BACKEND_NMCLI) {
+			ExecResult taken = self.importNmcli(file);
+			if (!taken.ok()) { throw f"NetworkManager did not take {file}: {taken.stderr().trim()}"; }
+			ExecResult raised = self.nmcli(["connection", "up", self.profile]);
+			if (!raised.ok()) {
+				self.disconnect();
+				throw f"The tunnel did not come up: {raised.stderr().trim()}";
+			}
+			return;
 		}
+		if (backend == TUNNEL_BACKEND_SCUTIL) {
+			ExecResult raised = ChildProcess.run("/usr/sbin/scutil", ["--nc", "start", self.profile], timeoutMilliseconds=45000);
+			if (!raised.ok()) {
+				string err = raised.stderr().trim();
+				throw f"The tunnel did not come up: {err}";
+			}
+			return;
+		}
+		self.connectWgQuick(file);
 	}
 
-	public void disconnect() { self.nmcli(["connection", "delete", self.profile]); }
+	public void disconnect() {
+		string dir = "";
+		try { dir = self.runtimeDir(); } catch (string ignored) {}
+		string staged = dir.isEmpty() ? "" : self.stagedConfigPath(dir);
+		string downConf = dir.isEmpty() ? "" : self.teardownConfigPath(dir);
+		// Always purge any leftover secret staging file first.
+		if (!staged.isEmpty()) { TunnelSecretFile.secureZeroAndRemove(staged); }
+
+		TunnelBackendKind backend = self.activeBackend();
+		if (backend == TUNNEL_BACKEND_NMCLI) {
+			self.nmcli(["connection", "delete", self.profile]);
+			if (!downConf.isEmpty()) { TunnelSecretFile.secureZeroAndRemove(downConf); }
+			return;
+		}
+		if (backend == TUNNEL_BACKEND_SCUTIL) {
+			ChildProcess.run("/usr/sbin/scutil", ["--nc", "stop", self.profile], timeoutMilliseconds=15000);
+			if (!downConf.isEmpty()) { TunnelSecretFile.secureZeroAndRemove(downConf); }
+			return;
+		}
+		string wgQuick = Platform.isMacOS() ? self.resolveMacOSTool("wg-quick") : (Process.findExecutable("wg-quick") ?? "");
+		try {
+			if (!wgQuick.isEmpty()) {
+				string target = (!downConf.isEmpty() && FileSystem.isFile(downConf)) ? downConf : self.profile;
+				if (Platform.isMacOS()) {
+					ChildProcess.run(wgQuick, ["down", target], environment=self.macosToolEnv(), timeoutMilliseconds=30000);
+				} else {
+					ChildProcess.run(wgQuick, ["down", target], timeoutMilliseconds=30000);
+				}
+			}
+		} finally {
+			if (!downConf.isEmpty()) { TunnelSecretFile.secureZeroAndRemove(downConf); }
+		}
+	}
 }

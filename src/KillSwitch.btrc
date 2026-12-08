@@ -1,0 +1,654 @@
+import Library.Core.Collections.Vector;
+import Library.Core.Text.StringBuilder;
+import Library.Core.Text.Strings;
+import Library.Net.Sockets.IPv4Address;
+import Library.Net.Sockets.TCPStream;
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Process;
+
+enum KillSwitchState {
+	KILL_SWITCH_OFF,
+	KILL_SWITCH_ARMED,
+	KILL_SWITCH_HELPER_REQUIRED,
+	KILL_SWITCH_ERROR
+};
+
+// Validated endpoint target (IPv4 or IPv6 literal + UDP port) parsed from a WireGuard [Peer] Endpoint.
+class KillSwitchEndpoint {
+	public string host;
+	public int port;
+	public bool isIpv6;
+	public bool valid;
+
+	public KillSwitchEndpoint(string host, int port, bool isIpv6, bool valid) {
+		self.host = host;
+		self.port = port;
+		self.isIpv6 = isIpv6;
+		self.valid = valid;
+	}
+
+	class KillSwitchEndpoint none() { return KillSwitchEndpoint("", 0, false, false); }
+
+	class bool isValidPort(int port) { return port >= 1 && port <= 65535; }
+
+	class bool isValidIpv4(string text) {
+		if (text.isEmpty() || text.length > 15) { return false; }
+		return IPv4Address.parse(text) != null;
+	}
+
+	// Strictly validates an IPv6 literal (hex digits and colons, optional embedded IPv4 tail).
+	// Rejects whitespace, quotes, brackets, braces, semicolons, newlines, and non-address characters.
+	class bool isValidIpv6(string text) {
+		if (text.length < 2 || text.length > 45) { return false; }
+		if (!text.contains(":")) { return false; }
+		if (text.startsWith(":") && !text.startsWith("::")) { return false; }
+		if (text.endsWith(":") && !text.endsWith("::")) { return false; }
+		int colonCount = 0;
+		int doubleColonCount = 0;
+		int groupLen = 0;
+		bool prevColon = false;
+		for (int i = 0; i < text.length; i++) {
+			char c = text[i];
+			bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+			if (c == ':') {
+				colonCount++;
+				if (prevColon) {
+					doubleColonCount++;
+					if (doubleColonCount > 1) { return false; }
+				}
+				groupLen = 0;
+				prevColon = true;
+			} else if (isHex) {
+				groupLen++;
+				if (groupLen > 4) { return false; }
+				prevColon = false;
+			} else if (c == '.') {
+				// Allow IPv4-mapped IPv6 suffix (e.g. ::ffff:203.0.113.10)
+				int lastColon = text.lastIndexOf(":");
+				if (lastColon < 0 || lastColon + 1 >= text.length) { return false; }
+				string tail = text.substring(lastColon + 1, text.length - lastColon - 1);
+				return KillSwitchEndpoint.isValidIpv4(tail);
+			} else {
+				return false;
+			}
+		}
+		if (colonCount > 7) { return false; }
+		if (doubleColonCount == 0 && colonCount != 7) { return false; }
+		return true;
+	}
+
+	class int parsePort(string text) {
+		string trimmed = text.trim();
+		if (trimmed.isEmpty() || trimmed.length > 5) { return -1; }
+		int value = 0;
+		for (int i = 0; i < trimmed.length; i++) {
+			char c = trimmed[i];
+			if (c < '0' || c > '9') { return -1; }
+			value = value * 10 + ((int)c - (int)'0');
+		}
+		return KillSwitchEndpoint.isValidPort(value) ? value : -1;
+	}
+
+	// Parses WireGuard Endpoint text ("203.0.113.10:51820", "[2001:db8::1]:51820", or "vpn.example.net:51820").
+	// When resolveHostnames is true, resolves DNS hostnames to an IPv4 literal via the system resolver.
+	class KillSwitchEndpoint parse(string endpointText, bool resolveHostnames = true) {
+		string raw = endpointText.trim();
+		if (raw.isEmpty() || raw == "Not specified" || raw == "File not found" || raw == "Unreadable file") {
+			return KillSwitchEndpoint.none();
+		}
+		string host = "";
+		string portText = "";
+		if (raw.startsWith("[")) {
+			int closeBracket = raw.indexOf("]");
+			if (closeBracket <= 1 || closeBracket + 2 >= raw.length || raw[closeBracket + 1] != ':') {
+				return KillSwitchEndpoint.none();
+			}
+			host = raw.substring(1, closeBracket - 1).trim();
+			portText = raw.substring(closeBracket + 2, raw.length - closeBracket - 2).trim();
+		} else {
+			int colon = raw.lastIndexOf(":");
+			if (colon <= 0 || colon + 1 >= raw.length) {
+				return KillSwitchEndpoint.none();
+			}
+			host = raw.substring(0, colon).trim();
+			portText = raw.substring(colon + 1, raw.length - colon - 1).trim();
+		}
+		int port = KillSwitchEndpoint.parsePort(portText);
+		if (port < 1) { return KillSwitchEndpoint.none(); }
+		if (KillSwitchEndpoint.isValidIpv4(host)) {
+			return KillSwitchEndpoint(host, port, false, true);
+		}
+		if (KillSwitchEndpoint.isValidIpv6(host)) {
+			return KillSwitchEndpoint(host, port, true, true);
+		}
+		if (resolveHostnames && KillSwitchEndpoint.isValidHostname(host)) {
+			IPv4Address? resolved = TCPStream.resolve(host);
+			if (resolved != null) {
+				return KillSwitchEndpoint(resolved.toString(), port, false, true);
+			}
+		}
+		return KillSwitchEndpoint.none();
+	}
+
+	class bool isValidHostname(string host) {
+		if (host.isEmpty() || host.length > 253) { return false; }
+		for (int i = 0; i < host.length; i++) {
+			char c = host[i];
+			bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.';
+			if (!ok) { return false; }
+		}
+		return !host.startsWith("-") && !host.endsWith("-") && !host.startsWith(".") && !host.endsWith(".");
+	}
+}
+
+// Validated inputs used to synthesize OS firewall kill switch rules.
+class KillSwitchRuleSpec {
+	public string tunnelInterface;
+	public string endpointIp;
+	public int endpointPort;
+	public bool endpointIsIpv6;
+	public bool allowLan;
+
+	public KillSwitchRuleSpec(string tunnelInterface, string endpointIp = "", int endpointPort = 0, bool endpointIsIpv6 = false, bool allowLan = false) {
+		self.tunnelInterface = tunnelInterface;
+		self.endpointIp = endpointIp;
+		self.endpointPort = endpointPort;
+		self.endpointIsIpv6 = endpointIsIpv6;
+		self.allowLan = allowLan;
+	}
+
+	class bool isValidInterfaceName(string name) {
+		if (name.isEmpty() || name.length > 15) { return false; }
+		for (int i = 0; i < name.length; i++) {
+			char c = name[i];
+			bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+			if (!ok) { return false; }
+		}
+		return true;
+	}
+
+	public bool hasEndpoint() { return !self.endpointIp.isEmpty() && self.endpointPort > 0; }
+
+	public void validate() {
+		if (!KillSwitchRuleSpec.isValidInterfaceName(self.tunnelInterface)) {
+			throw f"Invalid tunnel interface name for Kill Switch: '{self.tunnelInterface}'";
+		}
+		if (!self.endpointIp.isEmpty() || self.endpointPort != 0) {
+			if (!KillSwitchEndpoint.isValidPort(self.endpointPort)) {
+				throw f"Invalid WireGuard endpoint UDP port for Kill Switch: {self.endpointPort}";
+			}
+			if (self.endpointIsIpv6) {
+				if (!KillSwitchEndpoint.isValidIpv6(self.endpointIp)) {
+					throw f"Invalid IPv6 endpoint address for Kill Switch: '{self.endpointIp}'";
+				}
+			} else {
+				if (!KillSwitchEndpoint.isValidIpv4(self.endpointIp)) {
+					throw f"Invalid IPv4 endpoint address for Kill Switch: '{self.endpointIp}'";
+				}
+			}
+		}
+	}
+
+	class KillSwitchRuleSpec fromEndpointText(string tunnelInterface, string endpointText, bool allowLan = false, bool resolveHostnames = true) {
+		KillSwitchEndpoint parsed = KillSwitchEndpoint.parse(endpointText, resolveHostnames);
+		if (parsed.valid) {
+			return KillSwitchRuleSpec(tunnelInterface, parsed.host, parsed.port, parsed.isIpv6, allowLan);
+		}
+		return KillSwitchRuleSpec(tunnelInterface, "", 0, false, allowLan);
+	}
+}
+
+// Pure OS firewall rule generator and active-ruleset output verifier for Linux (nftables) and macOS (pf).
+class KillSwitchRuleGenerator {
+	class string linuxTableName() { return "btrc_vpn_killswitch"; }
+
+	class string macosAnchorName() { return "com.btrc.vpn.killswitch"; }
+
+	// Generates an atomic, idempotent nftables ruleset in dedicated table `inet btrc_vpn_killswitch`.
+	// Drops all non-tunnel egress while allowing loopback, tunnel interface, active WireGuard endpoint UDP,
+	// and optionally RFC1918/link-local LAN subnets.
+	class string renderNftables(KillSwitchRuleSpec spec) {
+		spec.validate();
+		string table = KillSwitchRuleGenerator.linuxTableName();
+		var sb = StringBuilder();
+		sb.append(f"table inet {table}\n");
+		sb.append(f"flush table inet {table}\n\n");
+		sb.append(f"table inet {table} " + "{\n");
+		sb.append("    chain output {\n");
+		sb.append("        type filter hook output priority 0; policy drop;\n");
+		sb.append("        oifname \"lo\" accept\n");
+		sb.append(f"        oifname \"{spec.tunnelInterface}\" accept\n");
+		if (spec.hasEndpoint()) {
+			if (spec.endpointIsIpv6) {
+				sb.append(f"        ip6 daddr {spec.endpointIp} udp dport {spec.endpointPort} accept\n");
+			} else {
+				sb.append(f"        ip daddr {spec.endpointIp} udp dport {spec.endpointPort} accept\n");
+			}
+		}
+		if (spec.allowLan) {
+			sb.append("        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } accept\n");
+			sb.append("        ip6 daddr { fe80::/10, fc00::/7 } accept\n");
+		}
+		sb.append("    }\n");
+		sb.append("    chain forward {\n");
+		sb.append("        type filter hook forward priority 0; policy drop;\n");
+		sb.append(f"        iifname \"{spec.tunnelInterface}\" accept\n");
+		sb.append(f"        oifname \"{spec.tunnelInterface}\" accept\n");
+		sb.append("    }\n");
+		sb.append("}\n");
+		return sb.toString();
+	}
+
+	// Generates a macOS pf anchor ruleset for `com.btrc.vpn.killswitch`.
+	// Uses `pass quick` for loopback, tunnel interface, active endpoint UDP, and optional LAN,
+	// followed by `block drop out quick all` to block all non-VPN egress.
+	class string renderPf(KillSwitchRuleSpec spec) {
+		spec.validate();
+		var sb = StringBuilder();
+		sb.append("pass quick on lo0 all\n");
+		sb.append(f"pass quick on {spec.tunnelInterface} all\n");
+		if (spec.hasEndpoint()) {
+			string family = spec.endpointIsIpv6 ? "inet6" : "inet";
+			sb.append(f"pass out quick {family} proto udp to {spec.endpointIp} port {spec.endpointPort} keep state\n");
+		}
+		if (spec.allowLan) {
+			sb.append("pass out quick inet to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } keep state\n");
+			sb.append("pass out quick inet6 to { fe80::/10, fc00::/7 } keep state\n");
+		}
+		sb.append("block drop out quick all\n");
+		return sb.toString();
+	}
+
+	// Verifies `nft list table inet btrc_vpn_killswitch` output confirms an active drop policy.
+	class bool verifyNftablesOutput(string output) {
+		if (output.isEmpty()) { return false; }
+		return output.contains("table inet btrc_vpn_killswitch") && output.contains("chain output") && output.contains("policy drop") && output.contains("oifname \"lo\" accept");
+	}
+
+	// Verifies `pfctl -a com.btrc.vpn.killswitch -sr` output confirms active egress blocking and loopback allow.
+	class bool verifyPfOutput(string output) {
+		if (output.isEmpty()) { return false; }
+		bool hasDrop = output.contains("block drop out");
+		bool hasLoopback = output.contains("pass quick on lo0") || output.contains("pass on lo0");
+		return hasDrop && hasLoopback;
+	}
+}
+
+// Verified runtime status of the OS firewall Kill Switch.
+// `verified` is true ONLY when a live OS firewall inspection confirmed active drop rules.
+class KillSwitchStatus {
+	public KillSwitchState state;
+	public bool verified;
+	public bool helperAvailable;
+	public string backend;
+	public string detail;
+
+	public KillSwitchStatus(KillSwitchState state, bool verified, bool helperAvailable, string backend, string detail) {
+		self.state = state;
+		self.verified = verified;
+		self.helperAvailable = helperAvailable;
+		self.backend = backend;
+		self.detail = detail;
+	}
+
+	// Only true when OS firewall rule verification actively confirmed the kill switch rules.
+	public bool isArmed() { return self.state == KILL_SWITCH_ARMED && self.verified; }
+
+	public bool needsHelper() { return !self.isArmed() && (!self.helperAvailable || self.state == KILL_SWITCH_HELPER_REQUIRED); }
+
+	class KillSwitchStatus off(string backend, bool helperAvailable, string detail = "") { return KillSwitchStatus(KILL_SWITCH_OFF, false, helperAvailable, backend, detail); }
+
+	class KillSwitchStatus armed(string backend, string detail = "") { return KillSwitchStatus(KILL_SWITCH_ARMED, true, true, backend, detail); }
+
+	class KillSwitchStatus helperRequired(string backend, string detail) { return KillSwitchStatus(KILL_SWITCH_HELPER_REQUIRED, false, false, backend, detail); }
+
+	class KillSwitchStatus failed(string backend, bool helperAvailable, string detail) { return KillSwitchStatus(KILL_SWITCH_ERROR, false, helperAvailable, backend, detail); }
+}
+
+// Single source of truth for honest Kill Switch UI presentation.
+// Guarantees `"ON"` / `"armed"` are ONLY shown when live OS firewall verification reports active.
+class KillSwitchPresentation {
+	public bool showArmedBadge;
+	public bool showWarningBadge;
+	public string toggleText;
+	public string settingsSubtitle;
+	public string disconnectedSubtitle;
+
+	public KillSwitchPresentation(bool showArmedBadge, bool showWarningBadge, string toggleText, string settingsSubtitle, string disconnectedSubtitle) {
+		self.showArmedBadge = showArmedBadge;
+		self.showWarningBadge = showWarningBadge;
+		self.toggleText = toggleText;
+		self.settingsSubtitle = settingsSubtitle;
+		self.disconnectedSubtitle = disconnectedSubtitle;
+	}
+
+	class KillSwitchPresentation fromStatus(KillSwitchStatus status, bool desired) {
+		if (status.isArmed()) {
+			return KillSwitchPresentation(true, false, "ON", f"Armed via {status.backend} firewall", "Ready · Kill Switch armed");
+		}
+		if (status.needsHelper()) {
+			string heroSub = desired ? "Kill Switch: Helper Required (Off)" : "Ready to connect";
+			return KillSwitchPresentation(false, desired, "OFF", "Kill Switch: Helper Required (Off)", heroSub);
+		}
+		if (status.state == KILL_SWITCH_ERROR) {
+			return KillSwitchPresentation(false, true, "OFF", "Kill Switch: Error (Off)", "Kill Switch: Helper Required (Off)");
+		}
+		if (desired) {
+			// Settings wanted Kill Switch on, but live firewall verification did NOT confirm active rules.
+			return KillSwitchPresentation(false, true, "OFF", "Kill Switch: Helper Required (Off)", "Kill Switch: Helper Required (Off)");
+		}
+		return KillSwitchPresentation(false, false, "OFF", "Block traffic if tunnel drops", "Ready to connect");
+	}
+}
+
+interface IKillSwitch {
+	KillSwitchStatus status();
+	KillSwitchStatus enable(KillSwitchRuleSpec spec);
+	KillSwitchStatus disable();
+}
+
+// Real OS firewall Kill Switch provider:
+// - Linux: `nftables` table `inet btrc_vpn_killswitch` via root or root-owned privileged `vpn-killswitch` wrapper.
+// - macOS: `pf` anchor `com.btrc.vpn.killswitch` verified via `/sbin/pfctl -a com.btrc.vpn.killswitch -sr`.
+// Never fakes an armed state without live OS firewall rule verification.
+class SystemKillSwitch implements IKillSwitch {
+	public SystemKillSwitch() {}
+
+	// Checks that a candidate binary exists as a regular file owned by root and not group/world writable.
+	class bool isTrustedRootBinary(string path) {
+		if (path.isEmpty() || !PathTools.isAbsolute(path)) { return false; }
+		FileStatus st = FileSystem.stat(path);
+		if (!st.exists() || !st.isFile()) { return false; }
+		return st.uid == 0 && (st.permissions() & 0o022) == 0;
+	}
+
+	class string? resolveTrustedBinary(Vector<string> candidates) {
+		for candidate in candidates {
+			if (SystemKillSwitch.isTrustedRootBinary(candidate)) {
+				return candidate;
+			}
+		}
+		return null;
+	}
+
+	class string? resolveTrustedNft() { return SystemKillSwitch.resolveTrustedBinary(["/run/current-system/sw/bin/nft", "/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"]); }
+
+	class string? resolveTrustedPfctl() { return SystemKillSwitch.resolveTrustedBinary(["/sbin/pfctl"]); }
+
+	class string? resolveLinuxHelper() {
+		string envHelper = Environment.get("VPN_KILLSWITCH_BIN", "");
+		if (!envHelper.isEmpty() && SystemKillSwitch.isTrustedRootBinary(envHelper)) {
+			return envHelper;
+		}
+		return SystemKillSwitch.resolveTrustedBinary([
+			"/run/wrappers/bin/vpn-killswitch",
+			"/usr/local/libexec/vpn-killswitch",
+			"/usr/libexec/vpn-killswitch"
+		]);
+	}
+
+	class string? resolveMacOSHelper() {
+		string envHelper = Environment.get("VPN_KILLSWITCH_BIN", "");
+		if (!envHelper.isEmpty() && SystemKillSwitch.isTrustedRootBinary(envHelper)) {
+			return envHelper;
+		}
+		return SystemKillSwitch.resolveTrustedBinary([
+			"/Library/PrivilegedHelperTools/com.btrc.vpn.killswitch",
+			"/usr/local/libexec/vpn-killswitch"
+		]);
+	}
+
+	// Direct nftables status verification (used by root and by the privileged vpn-killswitch helper).
+	class KillSwitchStatus verifyNftablesDirect() {
+		string? nft = SystemKillSwitch.resolveTrustedNft();
+		if (nft == null) {
+			return KillSwitchStatus.helperRequired("nftables", "Kill Switch requires nftables (nft) installed in a trusted system path.");
+		}
+		ExecResult listed = ChildProcess.run(nft, ["list", "table", "inet", KillSwitchRuleGenerator.linuxTableName()], timeoutMilliseconds=10000);
+		if (listed.ok()) {
+			if (KillSwitchRuleGenerator.verifyNftablesOutput(listed.stdout())) {
+				return KillSwitchStatus.armed("nftables", "Active via nftables table inet btrc_vpn_killswitch");
+			}
+			return KillSwitchStatus.off("nftables", true, "nftables table exists without active drop policy");
+		}
+		string err = listed.stderr().trim();
+		string errLower = err.toLower();
+		if (errLower.contains("no such file or directory") || errLower.contains("does not exist")) {
+			return KillSwitchStatus.off("nftables", true, "Kill Switch rules are not loaded");
+		}
+		if (errLower.contains("operation not permitted") || errLower.contains("permission denied")) {
+			return KillSwitchStatus.helperRequired("nftables", "Kill Switch requires CAP_NET_ADMIN or the privileged vpn-killswitch helper (NixOS: programs.vpn.enable = true).");
+		}
+		return KillSwitchStatus.failed("nftables", Platform.isRoot(), err.isEmpty() ? "Unable to query nftables table inet btrc_vpn_killswitch" : err);
+	}
+
+	// Direct nftables apply + verify (used by root and by the privileged vpn-killswitch helper).
+	class KillSwitchStatus enableNftablesDirect(KillSwitchRuleSpec spec) {
+		string rules = KillSwitchRuleGenerator.renderNftables(spec);
+		string? nft = SystemKillSwitch.resolveTrustedNft();
+		if (nft == null) {
+			throw "Kill Switch requires nftables (nft) installed in a trusted system path.";
+		}
+		ExecResult applied = ChildProcess.run(nft, ["-f", "-"], timeoutMilliseconds=10000, stdinData=rules);
+		if (!applied.ok()) {
+			string err = applied.stderr().trim();
+			if (err.isEmpty()) { err = "nft failed to apply table inet btrc_vpn_killswitch"; }
+			throw f"Kill Switch failed to apply nftables rules: {err}";
+		}
+		KillSwitchStatus verified = SystemKillSwitch.verifyNftablesDirect();
+		if (!verified.isArmed()) {
+			throw f"Kill Switch verification failed after applying nftables rules: {verified.detail}";
+		}
+		return verified;
+	}
+
+	// Direct nftables teardown (deletes ONLY table inet btrc_vpn_killswitch).
+	class KillSwitchStatus disableNftablesDirect() {
+		string? nft = SystemKillSwitch.resolveTrustedNft();
+		if (nft == null) {
+			return KillSwitchStatus.helperRequired("nftables", "Kill Switch requires nftables (nft) installed in a trusted system path.");
+		}
+		ExecResult deleted = ChildProcess.run(nft, ["delete", "table", "inet", KillSwitchRuleGenerator.linuxTableName()], timeoutMilliseconds=10000);
+		if (!deleted.ok()) {
+			string err = deleted.stderr().trim();
+			string errLower = err.toLower();
+			if (!errLower.contains("no such file or directory") && !errLower.contains("does not exist")) {
+				throw f"Kill Switch failed to remove nftables table: {err}";
+			}
+		}
+		return SystemKillSwitch.verifyNftablesDirect();
+	}
+
+	// Direct macOS pf status verification via `/sbin/pfctl -a com.btrc.vpn.killswitch -sr`.
+	class KillSwitchStatus verifyPfDirect() {
+		string? pfctl = SystemKillSwitch.resolveTrustedPfctl();
+		if (pfctl == null) {
+			return KillSwitchStatus.helperRequired("pf", "Kill Switch requires /sbin/pfctl on macOS.");
+		}
+		ExecResult listed = ChildProcess.run(pfctl, ["-a", KillSwitchRuleGenerator.macosAnchorName(), "-sr"], timeoutMilliseconds=10000);
+		if (listed.ok()) {
+			if (KillSwitchRuleGenerator.verifyPfOutput(listed.stdout())) {
+				return KillSwitchStatus.armed("pf", "Active via macOS pf anchor com.btrc.vpn.killswitch");
+			}
+			return KillSwitchStatus.off("pf", Platform.isRoot(), "pf anchor com.btrc.vpn.killswitch has no active kill switch rules");
+		}
+		string err = listed.stderr().trim();
+		string errLower = err.toLower();
+		if (errLower.contains("permission denied") || errLower.contains("operation not permitted") || errLower.contains("/dev/pf")) {
+			return KillSwitchStatus.helperRequired("pf", "Kill Switch requires root or a privileged pf helper to manage anchor com.btrc.vpn.killswitch (/dev/pf permission denied).");
+		}
+		return KillSwitchStatus.failed("pf", Platform.isRoot(), err.isEmpty() ? "Unable to inspect pf anchor com.btrc.vpn.killswitch" : err);
+	}
+
+	// Direct macOS pf apply + verify via `/sbin/pfctl -a com.btrc.vpn.killswitch -f -`.
+	class KillSwitchStatus enablePfDirect(KillSwitchRuleSpec spec) {
+		string rules = KillSwitchRuleGenerator.renderPf(spec);
+		string? pfctl = SystemKillSwitch.resolveTrustedPfctl();
+		if (pfctl == null) {
+			throw "Kill Switch requires /sbin/pfctl on macOS.";
+		}
+		ExecResult loaded = ChildProcess.run(pfctl, ["-a", KillSwitchRuleGenerator.macosAnchorName(), "-f", "-"], timeoutMilliseconds=10000, stdinData=rules);
+		if (!loaded.ok()) {
+			string err = loaded.stderr().trim();
+			if (err.isEmpty()) { err = "pfctl failed to load anchor com.btrc.vpn.killswitch"; }
+			throw f"Kill Switch requires root or a privileged pf helper: {err}";
+		}
+		// Ensure pf is enabled (pfctl -E returns non-zero only if unprivileged or broken).
+		ChildProcess.run(pfctl, ["-E"], timeoutMilliseconds=10000);
+		KillSwitchStatus verified = SystemKillSwitch.verifyPfDirect();
+		if (!verified.isArmed()) {
+			throw f"Kill Switch verification failed for pf anchor com.btrc.vpn.killswitch: {verified.detail}";
+		}
+		return verified;
+	}
+
+	// Direct macOS pf teardown (flushes ONLY anchor com.btrc.vpn.killswitch).
+	class KillSwitchStatus disablePfDirect() {
+		string? pfctl = SystemKillSwitch.resolveTrustedPfctl();
+		if (pfctl == null) {
+			return KillSwitchStatus.helperRequired("pf", "Kill Switch requires /sbin/pfctl on macOS.");
+		}
+		ExecResult flushed = ChildProcess.run(pfctl, ["-a", KillSwitchRuleGenerator.macosAnchorName(), "-F", "all"], timeoutMilliseconds=10000);
+		if (!flushed.ok()) {
+			string err = flushed.stderr().trim();
+			throw f"Kill Switch failed to flush pf anchor com.btrc.vpn.killswitch: {err}";
+		}
+		return SystemKillSwitch.verifyPfDirect();
+	}
+
+	private Vector<string> helperEnableArgs(KillSwitchRuleSpec spec) {
+		Vector<string> args = ["enable", "--interface", spec.tunnelInterface];
+		if (spec.hasEndpoint()) {
+			string ep = spec.endpointIsIpv6 ? f"[{spec.endpointIp}]:{spec.endpointPort}" : f"{spec.endpointIp}:{spec.endpointPort}";
+			args.push("--endpoint");
+			args.push(ep);
+		}
+		if (spec.allowLan) {
+			args.push("--allow-lan");
+		}
+		return args;
+	}
+
+	private KillSwitchStatus statusViaHelper(string helper, string backend) {
+		ExecResult res = ChildProcess.run(helper, ["status"], timeoutMilliseconds=10000);
+		string out = res.trimmed();
+		if (res.ok() && out == "active") {
+			return KillSwitchStatus.armed(backend, f"Active via {backend} firewall");
+		}
+		if (res.code == 3 || (res.ok() && out == "inactive")) {
+			return KillSwitchStatus.off(backend, true, "Kill Switch is off");
+		}
+		string err = res.stderr().trim();
+		if (err.toLower().contains("permission denied") || err.toLower().contains("operation not permitted")) {
+			return KillSwitchStatus.helperRequired(backend, err);
+		}
+		return KillSwitchStatus.failed(backend, true, err.isEmpty() ? f"Kill Switch helper status failed (exit {res.code})" : err);
+	}
+
+	public KillSwitchStatus status() {
+		if (Platform.isLinux()) {
+			string? helper = SystemKillSwitch.resolveLinuxHelper();
+			if (helper != null) {
+				return self.statusViaHelper(helper, "nftables");
+			}
+			if (Platform.isRoot()) {
+				return SystemKillSwitch.verifyNftablesDirect();
+			}
+			KillSwitchStatus probe = SystemKillSwitch.verifyNftablesDirect();
+			if (probe.isArmed()) { return probe; }
+			return KillSwitchStatus.helperRequired("nftables", "Kill Switch requires root or the privileged vpn-killswitch helper (NixOS: programs.vpn.enable = true).");
+		}
+		if (Platform.isMacOS()) {
+			string? helper = SystemKillSwitch.resolveMacOSHelper();
+			if (helper != null) {
+				return self.statusViaHelper(helper, "pf");
+			}
+			return SystemKillSwitch.verifyPfDirect();
+		}
+		return KillSwitchStatus.helperRequired("unsupported", "OS firewall Kill Switch is unsupported on this platform.");
+	}
+
+	public KillSwitchStatus enable(KillSwitchRuleSpec spec) {
+		spec.validate();
+		if (Platform.isLinux()) {
+			string? helper = SystemKillSwitch.resolveLinuxHelper();
+			if (helper != null) {
+				ExecResult applied = ChildProcess.run(helper, self.helperEnableArgs(spec), timeoutMilliseconds=10000);
+				if (!applied.ok()) {
+					string err = applied.stderr().trim();
+					if (err.isEmpty()) { err = f"vpn-killswitch helper failed (exit {applied.code})"; }
+					throw err;
+				}
+				KillSwitchStatus verified = self.statusViaHelper(helper, "nftables");
+				if (!verified.isArmed()) {
+					throw f"Kill Switch verification failed: {verified.detail}";
+				}
+				return verified;
+			}
+			if (Platform.isRoot()) {
+				return SystemKillSwitch.enableNftablesDirect(spec);
+			}
+			throw "Kill Switch requires root or the privileged vpn-killswitch helper (NixOS: programs.vpn.enable = true).";
+		}
+		if (Platform.isMacOS()) {
+			string? helper = SystemKillSwitch.resolveMacOSHelper();
+			if (helper != null) {
+				ExecResult applied = ChildProcess.run(helper, self.helperEnableArgs(spec), timeoutMilliseconds=10000);
+				if (!applied.ok()) {
+					string err = applied.stderr().trim();
+					if (err.isEmpty()) { err = f"vpn-killswitch helper failed (exit {applied.code})"; }
+					throw err;
+				}
+				KillSwitchStatus verified = self.statusViaHelper(helper, "pf");
+				if (!verified.isArmed()) {
+					throw f"Kill Switch verification failed: {verified.detail}";
+				}
+				return verified;
+			}
+			if (Platform.isRoot()) {
+				return SystemKillSwitch.enablePfDirect(spec);
+			}
+			throw "Kill Switch requires root or a privileged pf helper to load anchor com.btrc.vpn.killswitch (/dev/pf permission denied).";
+		}
+		throw "OS firewall Kill Switch is unsupported on this platform.";
+	}
+
+	public KillSwitchStatus disable() {
+		if (Platform.isLinux()) {
+			string? helper = SystemKillSwitch.resolveLinuxHelper();
+			if (helper != null) {
+				ExecResult removed = ChildProcess.run(helper, ["disable"], timeoutMilliseconds=10000);
+				if (!removed.ok()) {
+					string err = removed.stderr().trim();
+					throw err.isEmpty() ? f"vpn-killswitch disable failed (exit {removed.code})" : err;
+				}
+				return self.statusViaHelper(helper, "nftables");
+			}
+			if (Platform.isRoot()) {
+				return SystemKillSwitch.disableNftablesDirect();
+			}
+			KillSwitchStatus current = self.status();
+			if (!current.isArmed()) { return current; }
+			throw "Kill Switch requires root or the privileged vpn-killswitch helper to disable active rules.";
+		}
+		if (Platform.isMacOS()) {
+			string? helper = SystemKillSwitch.resolveMacOSHelper();
+			if (helper != null) {
+				ExecResult removed = ChildProcess.run(helper, ["disable"], timeoutMilliseconds=10000);
+				if (!removed.ok()) {
+					string err = removed.stderr().trim();
+					throw err.isEmpty() ? f"vpn-killswitch disable failed (exit {removed.code})" : err;
+				}
+				return self.statusViaHelper(helper, "pf");
+			}
+			if (Platform.isRoot()) {
+				return SystemKillSwitch.disablePfDirect();
+			}
+			KillSwitchStatus current = self.status();
+			if (!current.isArmed()) { return current; }
+			throw "Kill Switch requires root or a privileged pf helper to flush anchor com.btrc.vpn.killswitch.";
+		}
+		return KillSwitchStatus.helperRequired("unsupported", "OS firewall Kill Switch is unsupported on this platform.");
+	}
+}

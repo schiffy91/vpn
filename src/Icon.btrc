@@ -15,8 +15,9 @@ enum ShieldTone {
 };
 
 // Rasterizes the WireGuard shield emblem with Library.Media.Image SDF badges,
-// portable 2x action glyphs via Library.UI.Native.SymbolRasterizer, and 2x PNG tray icons.
+// dynamic backing-scale action glyphs via Library.UI.Native.SymbolRasterizer, and 2x PNG tray icons.
 class ShieldIcons {
+	public double scale;
 	public Image disconnectedHero;
 	public Image connectingHero;
 	public Image connectedHero;
@@ -30,28 +31,46 @@ class ShieldIcons {
 	public Image chevronNormal;
 	public Image chevronDisabled;
 	public Image lockEnabled;
+	public Image lockWarning;
 	public Image lockDisabled;
 	public Image checkActive;
 	public string trayDisconnectedPath = "";
 	public string trayConnectingPath = "";
 	public string trayConnectedPath = "";
 
-	public ShieldIcons() {
-		self.disconnectedHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_DISCONNECTED);
-		self.connectingHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_CONNECTING);
-		self.connectedHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_CONNECTED);
-		self.errorHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_ERROR);
-		self.folderEnabled = SymbolRasterizer.rasterize(SYMBOL_FOLDER, 26, RGBA(232, 236, 244, 255), 2.1);
-		self.folderDisabled = SymbolRasterizer.rasterize(SYMBOL_FOLDER, 26, RGBA(104, 111, 124, 255), 2.1);
-		self.xmarkNormal = SymbolRasterizer.rasterize(SYMBOL_CLOSE, 24, RGBA(255, 224, 222, 255), 2.4);
-		self.xmarkHovered = SymbolRasterizer.rasterize(SYMBOL_CLOSE, 24, RGBA(255, 255, 255, 255), 2.4);
-		self.gearNormal = SymbolRasterizer.rasterize(SYMBOL_GEAR, 24, RGBA(186, 194, 208, 255), 2.1);
-		self.gearHovered = SymbolRasterizer.rasterize(SYMBOL_GEAR, 24, RGBA(242, 244, 248, 255), 2.1);
-		self.chevronNormal = SymbolRasterizer.rasterize(SYMBOL_CHEVRON_DOWN, 24, RGBA(220, 226, 238, 255), 2.3);
-		self.chevronDisabled = SymbolRasterizer.rasterize(SYMBOL_CHEVRON_DOWN, 24, RGBA(104, 111, 124, 255), 2.3);
-		self.lockEnabled = SymbolRasterizer.rasterize(SYMBOL_LOCK, 24, RGBA(68, 216, 106, 255), 2.1);
-		self.lockDisabled = SymbolRasterizer.rasterize(SYMBOL_LOCK, 24, RGBA(142, 149, 162, 255), 2.1);
-		self.checkActive = SymbolRasterizer.rasterize(SYMBOL_CHECK, 24, RGBA(68, 216, 106, 255), 2.5);
+	class double normalizeScale(double rawScale) {
+		if (!Math.isFinite(rawScale) || rawScale <= 0.0) { return 1.0; }
+		if (rawScale < 1.0) { return 1.0; }
+		if (rawScale > 4.0) { return 4.0; }
+		return rawScale;
+	}
+
+	class int scaledPixels(double logicalSize, double backingScale) {
+		int px = (int)Math.round(logicalSize * backingScale);
+		return px < 1 ? 1 : px;
+	}
+
+	public ShieldIcons(double backingScale = 2.0) {
+		double s = ShieldIcons.normalizeScale(backingScale);
+		self.scale = s;
+		int folderPx = ShieldIcons.scaledPixels(13.0, s);
+		int glyphPx = ShieldIcons.scaledPixels(12.0, s);
+		self.disconnectedHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_DISCONNECTED, s);
+		self.connectingHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_CONNECTING, s);
+		self.connectedHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_CONNECTED, s);
+		self.errorHero = ShieldIcons.renderHeroBadge(SHIELD_TONE_ERROR, s);
+		self.folderEnabled = SymbolRasterizer.rasterize(SYMBOL_FOLDER, folderPx, RGBA(232, 236, 244, 255), 1.05 * s);
+		self.folderDisabled = SymbolRasterizer.rasterize(SYMBOL_FOLDER, folderPx, RGBA(104, 111, 124, 255), 1.05 * s);
+		self.xmarkNormal = SymbolRasterizer.rasterize(SYMBOL_CLOSE, glyphPx, RGBA(255, 224, 222, 255), 1.20 * s);
+		self.xmarkHovered = SymbolRasterizer.rasterize(SYMBOL_CLOSE, glyphPx, RGBA(255, 255, 255, 255), 1.20 * s);
+		self.gearNormal = SymbolRasterizer.rasterize(SYMBOL_GEAR, glyphPx, RGBA(186, 194, 208, 255), 1.05 * s);
+		self.gearHovered = SymbolRasterizer.rasterize(SYMBOL_GEAR, glyphPx, RGBA(242, 244, 248, 255), 1.05 * s);
+		self.chevronNormal = SymbolRasterizer.rasterize(SYMBOL_CHEVRON_DOWN, glyphPx, RGBA(220, 226, 238, 255), 1.15 * s);
+		self.chevronDisabled = SymbolRasterizer.rasterize(SYMBOL_CHEVRON_DOWN, glyphPx, RGBA(104, 111, 124, 255), 1.15 * s);
+		self.lockEnabled = SymbolRasterizer.rasterize(SYMBOL_LOCK, glyphPx, RGBA(68, 216, 106, 255), 1.05 * s);
+		self.lockWarning = SymbolRasterizer.rasterize(SYMBOL_WARNING, glyphPx, RGBA(245, 166, 35, 255), 1.05 * s);
+		self.lockDisabled = SymbolRasterizer.rasterize(SYMBOL_LOCK, glyphPx, RGBA(142, 149, 162, 255), 1.05 * s);
+		self.checkActive = SymbolRasterizer.rasterize(SYMBOL_CHECK, glyphPx, RGBA(68, 216, 106, 255), 1.25 * s);
 	}
 
 	public Image heroFor(ShieldTone tone) {
@@ -223,8 +242,9 @@ class ShieldIcons {
 		return image;
 	}
 
-	// Renders a 72x72 (36x36 @ 2x) rounded emblem badge using Library.Media.Image SDF primitives.
-	class Image renderHeroBadge(ShieldTone tone) {
+	// Renders a 36x36 logical rounded emblem badge scaled dynamically by `backingScale`.
+	class Image renderHeroBadge(ShieldTone tone, double backingScale = 2.0) {
+		double s = ShieldIcons.normalizeScale(backingScale);
 		RGBA topColor = RGBA(158, 166, 179, 255);
 		RGBA bottomColor = RGBA(116, 124, 138, 255);
 		RGBA badgeFill = RGBA(142, 149, 162, 31);
@@ -245,12 +265,19 @@ class ShieldIcons {
 			badgeFill = RGBA(255, 69, 58, 36);
 			badgeBorder = RGBA(255, 69, 58, 102);
 		}
-		Image badge = Image(72, 72);
+		int badgePx = ShieldIcons.scaledPixels(36.0, s);
+		int shieldPx = ShieldIcons.scaledPixels(26.0, s);
+		double pad = Math.maxDouble(0.5, 0.5 * s);
+		double inner = (double)badgePx - pad * 2.0;
+		double radius = 9.0 * s;
+		double borderW = 1.0 * s;
+		Image badge = Image(badgePx, badgePx);
 		badge.fill(RGBA(32, 35, 41, 255));
-		badge.fillRoundedRect(1.0, 1.0, 70.0, 70.0, 18.0, badgeFill);
-		badge.strokeRoundedRect(1.0, 1.0, 70.0, 70.0, 18.0, 2.0, badgeBorder);
-		Image shield = ShieldIcons.rasterizeShield(52, topColor, bottomColor, false);
-		badge.compositeImage(shield, 10, 10);
+		badge.fillRoundedRect(pad, pad, inner, inner, radius, badgeFill);
+		badge.strokeRoundedRect(pad, pad, inner, inner, radius, borderW, badgeBorder);
+		Image shield = ShieldIcons.rasterizeShield(shieldPx, topColor, bottomColor, false);
+		int offset = (badgePx - shieldPx) / 2;
+		badge.compositeImage(shield, offset, offset);
 		return badge;
 	}
 }
