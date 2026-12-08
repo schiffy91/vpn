@@ -9,9 +9,7 @@ import ./Settings.btrc;
 import ./Tunnel.btrc;
 
 // Companion menu bar / system tray status item for VPN.
-// Lives in its own entrypoint because Library.UI.Native (MacOSMenu) and
-// Library.UI.Native.Tray (MacOSTray) currently declare conflicting ObjC
-// callback interfaces for -[NSMenuItem setTarget:].
+// Uses SystemTray.isAvailable() for portable headless/mobile degradation without #if guards.
 class VpnTrayStatus {
 	private Settings settings;
 	private ITunnel tunnel;
@@ -24,6 +22,8 @@ class VpnTrayStatus {
 		self.icons = ShieldIcons();
 		self.icons.prepareTrayIcons();
 	}
+
+	class bool supported() { return SystemTray.isAvailable(); }
 
 	class string tipForState(TunnelState state, string profileName) {
 		if (state == TUNNEL_UP) {
@@ -40,6 +40,10 @@ class VpnTrayStatus {
 	}
 
 	public bool start() {
+		if (!SystemTray.isAvailable()) {
+			self.tray = null;
+			return false;
+		}
 		try {
 			var statusTray = SystemTray("VPN").tip("VPN: Not connected").item("Toggle VPN", "vpn toggle").item("Open VPN", "vpn").item("Quit", TraySignal.quit());
 			string initialIcon = self.icons.trayPathFor(SHIELD_TONE_DISCONNECTED);

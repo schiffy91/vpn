@@ -2,6 +2,7 @@ import Library.Media.Image;
 import Library.System.FileSystem;
 import Library.System.FileSystem.IO;
 import Library.Testing;
+import Library.UI.Native.Tray;
 
 import vpn.Icon;
 import vpn.Profile;
@@ -40,11 +41,24 @@ void testSettings() {
 		Expect.strEq(settings.file(), "/keys/p3.conf", "clearing recent preserves active file");
 		Expect.intEq(settings.recentFiles().length, 0, "clearing recent empties history");
 
-		// Legacy config.json without recent field still populates recentFiles with file
+		// Kill Switch persistence across choose and clearRecent
+		Expect.isFalse(settings.killSwitch(), "kill switch defaults to off");
+		settings.setKillSwitch(true);
+		Expect.isTrue(Settings(directory.join("vpn")).killSwitch(), "kill switch persists across reloads");
+		Expect.strEq(Settings(directory.join("vpn")).file(), "/keys/p3.conf", "kill switch update preserves active file");
+		settings.choose("/keys/p6.conf");
+		Expect.isTrue(settings.killSwitch(), "choosing a profile preserves kill switch state");
+		settings.clearRecent();
+		Expect.isTrue(settings.killSwitch(), "clearing recent preserves kill switch state");
+		settings.setKillSwitch(false);
+		Expect.isFalse(Settings(directory.join("vpn")).killSwitch(), "kill switch disables cleanly");
+
+		// Legacy config.json without recent or killSwitch still loads cleanly
 		directory.writeFile("vpn/config.json", "{\"file\": \"/keys/legacy.conf\"}\n");
 		var legacyRecents = settings.recentFiles();
 		Expect.intEq(legacyRecents.length, 1, "legacy config exposes active file as recent");
 		Expect.strEq(legacyRecents.get(0), "/keys/legacy.conf", "legacy recent matches file");
+		Expect.isFalse(settings.killSwitch(), "legacy config without killSwitch defaults to false");
 
 		bool refused = false;
 		try { settings.choose(""); } catch (string error) { refused = error == "No file was named"; }
@@ -123,36 +137,23 @@ void testShieldIcons() {
 	Expect.intEq(icons.connectingHero.width, 72, "2x connecting badge width");
 	Expect.intEq(icons.connectedHero.width, 72, "2x connected badge width");
 	Expect.intEq(icons.errorHero.width, 72, "2x error badge width");
-	Expect.intEq(icons.spinnerFrames.length, 12, "12-step 2x spinner animation frames");
-	Expect.intEq(icons.spinnerFrame(0).width, 32, "2x spinner width");
-	Expect.intEq(icons.spinnerFrame(0).height, 32, "2x spinner height");
 	Expect.intEq(icons.folderEnabled.width, 26, "2x folder icon width");
 	Expect.intEq(icons.xmarkNormal.width, 24, "2x xmark icon width");
+	Expect.intEq(icons.gearNormal.width, 24, "2x gear icon width");
+	Expect.intEq(icons.chevronNormal.width, 24, "2x chevron icon width");
+	Expect.intEq(icons.lockEnabled.width, 24, "2x lock icon width");
+	Expect.intEq(icons.checkActive.width, 24, "2x check icon width");
 	Expect.isFalse(icons.connectedHero.diff(icons.disconnectedHero).exact(), "connected shield differs visually from disconnected shield");
 	Expect.isFalse(icons.connectingHero.diff(icons.disconnectedHero).exact(), "connecting shield differs visually from disconnected shield");
 	Expect.isFalse(icons.errorHero.diff(icons.disconnectedHero).exact(), "error shield differs visually from disconnected shield");
-	Expect.isFalse(icons.spinnerFrame(0).diff(icons.spinnerFrame(3)).exact(), "spinner frames rotate cleanly");
-	// Verify spinner ring renders symmetrically across full 32x32 ring (not clipped/squished)
-	Image ring = icons.spinnerFrame(0);
-	int minX = 32;
-	int maxX = -1;
-	int minY = 32;
-	int maxY = -1;
-	for (int py = 0; py < 32; py++) {
-		for (int px = 0; px < 32; px++) {
-			RGBA pxColor = ring.pixel(px, py);
-			if (pxColor.red > 80) {
-				if (px < minX) { minX = px; }
-				if (px > maxX) { maxX = px; }
-				if (py < minY) { minY = py; }
-				if (py > maxY) { maxY = py; }
-			}
-		}
-	}
-	Expect.isTrue((maxX - minX) >= 24, "spinner ring spans full horizontal diameter");
-	Expect.isTrue((maxY - minY) >= 24, "spinner ring spans full vertical diameter");
 	Expect.isFalse(icons.folderEnabled.diff(icons.folderDisabled).exact(), "enabled and disabled folder icons differ");
 	Expect.isFalse(icons.xmarkNormal.diff(icons.xmarkHovered).exact(), "normal and hovered xmark icons differ");
+	Expect.isFalse(icons.gearNormal.diff(icons.gearHovered).exact(), "normal and hovered gear icons differ");
+	Expect.isFalse(icons.chevronNormal.diff(icons.chevronDisabled).exact(), "enabled and disabled chevron icons differ");
+	Expect.isFalse(icons.lockEnabled.diff(icons.lockDisabled).exact(), "enabled and disabled lock icons differ");
+	// Verify desktop platform reports SystemTray availability without #if guards
+	bool trayAvail = SystemTray.isAvailable();
+	Expect.isTrue(trayAvail, "desktop targets expose SystemTray.isAvailable() == true");
 }
 
 int main() {
@@ -160,6 +161,6 @@ int main() {
 	testProfileParsing();
 	testErrorNormalizationAndUptime();
 	testShieldIcons();
-	print("PASS: settings, WireGuard profile parser, error normalizer, uptime formatter, and 2x shield icons");
+	print("PASS: settings, kill switch, WireGuard profile parser, error normalizer, uptime formatter, SDF shield badges, SymbolRasterizer glyphs, and SystemTray.isAvailable()");
 	return 0;
 }

@@ -1,0 +1,549 @@
+import Library.Core.Collections.Vector;
+import Library.Core.Math;
+import Library.Core.Time.Timer;
+import Library.Interop.Callback;
+import Library.Media.Image;
+import Library.Media.Image.PNG;
+import Library.System.FileSystem;
+import Library.System.Terminal.Console;
+import Library.Testing;
+import Library.Testing.QA;
+import Library.UI.Native;
+import Library.UI.Native.App;
+import Library.UI.Native.GUICaptureLayer;
+import Library.UI.Native.IApplication;
+import Library.UI.Native.IWindow;
+import Library.UI.Native.Tray;
+import Library.UI.Native.UIMonkey;
+
+import vpn.Icon;
+import vpn.Profile;
+import vpn.Settings;
+import vpn.Tunnel;
+import vpn.Window;
+
+// Minimal host attachment allowing deterministic synchronous draining of GUI.post
+// and GUI.dispatchBackground completions on the real native UI executor.
+class QaAppHost implements IApplicationHost {
+	public int turnRequests = 0;
+
+	public QaAppHost() {}
+
+	public bool requestTurn() {
+		self.turnRequests = self.turnRequests + 1;
+		return true;
+	}
+
+	public void scheduleTurn(unsigned long long monotonicDeadlineNs) {}
+}
+
+// Thread-safe controllable ITunnel executed on the real GUIBackgroundDispatcher worker pool.
+class QaControlledTunnel implements ITunnel {
+	private Atomic<int> _state;
+	private Atomic<bool> _failNext;
+	private Atomic<int> _connectCount;
+	private Atomic<int> _disconnectCount;
+
+	public QaControlledTunnel() {
+		self._state.init(0);
+		self._failNext.init(false);
+		self._connectCount.init(0);
+		self._disconnectCount.init(0);
+	}
+
+	public void setFailNext(bool fail) { self._failNext.store(fail, MemoryOrder.RELEASE); }
+
+	public int connectCount() { return self._connectCount.load(MemoryOrder.ACQUIRE); }
+
+	public int disconnectCount() { return self._disconnectCount.load(MemoryOrder.ACQUIRE); }
+
+	public TunnelState state() {
+		int raw = self._state.load(MemoryOrder.ACQUIRE);
+		if (raw == 2) { return TUNNEL_UP; }
+		if (raw == 1) { return TUNNEL_STARTING; }
+		return TUNNEL_DOWN;
+	}
+
+	public void connect(string file) {
+		self._connectCount.fetchAdd(1, MemoryOrder.ACQ_REL);
+		if (self._failNext.exchange(false, MemoryOrder.ACQ_REL)) {
+			self._state.store(0, MemoryOrder.RELEASE);
+			throw "The tunnel did not come up: Error: Connection activation failed: WireGuard peer handshake timed out (endpoint 198.51.100.20:51820 unreachable).";
+		}
+		if (file.isEmpty()) {
+			self._state.store(0, MemoryOrder.RELEASE);
+			throw "Choose a WireGuard file first";
+		}
+		if (!FileSystem.isFile(file)) {
+			self._state.store(0, MemoryOrder.RELEASE);
+			throw f"{file} is not there";
+		}
+		self._state.store(2, MemoryOrder.RELEASE);
+	}
+
+	public void disconnect() {
+		self._disconnectCount.fetchAdd(1, MemoryOrder.ACQ_REL);
+		self._state.store(0, MemoryOrder.RELEASE);
+	}
+}
+
+class VpnQaDriver {
+	public VpnWindow win;
+	public QaControlledTunnel tunnel;
+	public IApplicationHostAttachment attachment;
+	public UIGestureDriver gesture;
+	public Vector<string> serverPaths;
+	public int serverCursor = 0;
+
+	public VpnQaDriver(VpnWindow win, QaControlledTunnel tunnel, IApplicationHostAttachment attachment, Vector<string> serverPaths) {
+		self.win = win;
+		self.tunnel = tunnel;
+		self.attachment = attachment;
+		self.gesture = UIGestureDriver(400.0, 316.0, 20261208ULL);
+		self.serverPaths = serverPaths;
+	}
+
+	public void drainPendingWork() {
+		long long deadline = MonotonicClock.milliseconds() + 2000LL;
+		int spins = 0;
+		while (self.win.isWorkPending() && MonotonicClock.milliseconds() < deadline) {
+			self.attachment.serviceTurn();
+			if (!self.win.isWorkPending()) { break; }
+			spins = spins + 1;
+			if (spins > 200) {
+				Timer.sleepMillis(1);
+			}
+		}
+		// Flush any follow-up turn posted during completion.
+		self.attachment.serviceTurn();
+		if (self.win.isWorkPending()) {
+			throw "Timed out waiting for background VPN tunnel/settings work to settle";
+		}
+	}
+
+	public string nextAlternateServerPath() {
+		string current = self.win.activeProfilePath();
+		for (int step = 1; step <= self.serverPaths.length; step++) {
+			int idx = (self.serverCursor + step) % self.serverPaths.length;
+			string candidate = self.serverPaths.get(idx);
+			if (candidate != current) {
+				self.serverCursor = idx;
+				return candidate;
+			}
+		}
+		self.serverCursor = (self.serverCursor + 1) % self.serverPaths.length;
+		return self.serverPaths.get(self.serverCursor);
+	}
+
+	public int nextAlternateRecentIndex() {
+		var recents = self.win.recentProfilePaths();
+		string current = self.win.activeProfilePath();
+		for (int i = 0; i < recents.length; i++) {
+			if (recents.get(i) != current) { return i; }
+		}
+		return 0;
+	}
+}
+
+double srgbToLinear(double c) {
+	if (c <= 0.03928) { return c / 12.92; }
+	return Math.expDouble(2.4 * Math.logDouble((c + 0.055) / 1.055));
+}
+
+double relativeLuminance(RGBA c) {
+	double lr = srgbToLinear((double)c.red / 255.0);
+	double lg = srgbToLinear((double)c.green / 255.0);
+	double lb = srgbToLinear((double)c.blue / 255.0);
+	return 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+}
+
+double contrastRatio(RGBA a, RGBA b) {
+	double la = relativeLuminance(a);
+	double lb = relativeLuminance(b);
+	double hi = la > lb ? la : lb;
+	double lo = la > lb ? lb : la;
+	return (hi + 0.05) / (lo + 0.05);
+}
+
+int countAmberPixelsInBox(Image captured, double logicalWidth, double x0, double y0, double x1, double y1) {
+	int scale = (int)Math.roundDouble(logicalWidth > 0.0 ? ((double)captured.width / logicalWidth) : 1.0);
+	if (scale < 1) { scale = 1; }
+	int minX = (int)Math.floorDouble(x0 * (double)scale);
+	int minY = (int)Math.floorDouble(y0 * (double)scale);
+	int maxX = (int)Math.ceilDouble(x1 * (double)scale);
+	int maxY = (int)Math.ceilDouble(y1 * (double)scale);
+	if (minX < 0) { minX = 0; }
+	if (minY < 0) { minY = 0; }
+	if (maxX > captured.width) { maxX = captured.width; }
+	if (maxY > captured.height) { maxY = captured.height; }
+	int count = 0;
+	for (int y = minY; y < maxY; y++) {
+		for (int x = minX; x < maxX; x++) {
+			RGBA p = captured.pixel(x, y);
+			if (p.red > 170 && p.green > 110 && p.blue < 140 && p.alpha > 128) {
+				count = count + 1;
+			}
+		}
+	}
+	return count;
+}
+
+double peakAmberContrastInBox(Image captured, double logicalWidth, double x0, double y0, double x1, double y1, RGBA bg) {
+	int scale = (int)Math.roundDouble(logicalWidth > 0.0 ? ((double)captured.width / logicalWidth) : 1.0);
+	if (scale < 1) { scale = 1; }
+	int minX = (int)Math.floorDouble(x0 * (double)scale);
+	int minY = (int)Math.floorDouble(y0 * (double)scale);
+	int maxX = (int)Math.ceilDouble(x1 * (double)scale);
+	int maxY = (int)Math.ceilDouble(y1 * (double)scale);
+	if (minX < 0) { minX = 0; }
+	if (minY < 0) { minY = 0; }
+	if (maxX > captured.width) { maxX = captured.width; }
+	if (maxY > captured.height) { maxY = captured.height; }
+	double best = 1.0;
+	for (int y = minY; y < maxY; y++) {
+		for (int x = minX; x < maxX; x++) {
+			RGBA p = captured.pixel(x, y);
+			if (p.red > 170 && p.green > 110 && p.blue < 140 && p.alpha > 128) {
+				double cr = contrastRatio(p, bg);
+				if (cr > best) { best = cr; }
+			}
+		}
+	}
+	return best;
+}
+
+void savePngCapture(string path, Image img) {
+	var encoded = PNG.encode(img);
+	FileSystem.writeAtomicBytes(path, encoded, 0o644);
+}
+
+void verifyVisualAmberSpinnerAndStates(VpnQaDriver driver) {
+	FileSystem.mkdirp("build/screenshots", 0o755);
+	Vector<GUICaptureLayer> layers = [];
+	var win = driver.win;
+	double w = win.nativeWindow().contentWidth();
+
+	// 1. Disconnected baseline capture: dark root background, zero spinner amber pixels.
+	Image disconnImg = GUI.capture(win.rootView(), layers);
+	RGBA cornerPx = disconnImg.pixel(4, 4);
+	Expect.isTrue(cornerPx.red < 40 && cornerPx.green < 42 && cornerPx.blue < 48 && cornerPx.alpha == 255, "dark window root background renders cleanly");
+	savePngCapture("build/screenshots/vpn-disconnected.png", disconnImg);
+
+	// 2. Connecting state: verify native IProgressIndicator.setColor(amber) renders crisp amber spokes on dark Hero Card.
+	win.connect();
+	Expect.isTrue(win.phase() == VPN_UI_CONNECTING, "window enters Connecting phase");
+	Expect.isTrue(win.isSpinnerRunning() && win.isSpinnerVisible(), "native spinner running and visible during Connecting");
+	double sx = win.spinnerRootX();
+	double sy = win.spinnerRootY();
+	Image connIngImg = GUI.capture(win.rootView(), layers);
+	int amberCount = countAmberPixelsInBox(connIngImg, w, sx - 4.0, sy - 4.0, sx + 20.0, sy + 20.0);
+	double peakCr = peakAmberContrastInBox(connIngImg, w, sx - 4.0, sy - 4.0, sx + 20.0, sy + 20.0, RGBA(32, 35, 41, 255));
+	Expect.isTrue(amberCount >= 20, f"native amber IProgressIndicator must render crisp amber spokes on dark Hero Card (got {amberCount} pixels)");
+	Expect.isTrue(peakCr >= 8.0, f"native amber spinner peak contrast must be >= 8.0:1 (got {peakCr})");
+	savePngCapture("build/screenshots/vpn-connecting.png", connIngImg);
+	Console.log(f"VISUAL: native amber IProgressIndicator verified: {amberCount} amber pixels, peak contrast {Math.roundDouble(peakCr * 10.0) / 10.0}:1");
+
+	// 3. Connected state: spinner stops and clears completely; green badge rendered.
+	driver.tunnel.setFailNext(false);
+	driver.drainPendingWork();
+	Expect.isTrue(win.phase() == VPN_UI_CONNECTED, "tunnel completes into Connected");
+	Expect.isFalse(win.isSpinnerRunning() || win.isSpinnerVisible(), "native spinner stopped and hidden when Connected");
+	Image connectedImg = GUI.capture(win.rootView(), layers);
+	int ghostAmber = countAmberPixelsInBox(connectedImg, w, sx - 2.0, sy - 2.0, sx + 18.0, sy + 18.0);
+	Expect.intEq(ghostAmber, 0, "zero ghost amber pixels after spinner stops");
+	savePngCapture("build/screenshots/vpn-connected.png", connectedImg);
+
+	// 4. Server Picker Popover visual capture & Escape dismissal.
+	win.openServerPicker();
+	Expect.isTrue(win.isServerPickerOpen(), "server picker popover opens");
+	Image pickerImg = GUI.capture(win.rootView(), layers);
+	savePngCapture("build/screenshots/vpn-server-picker.png", pickerImg);
+	driver.gesture.pressEscape(win);
+	Expect.isFalse(win.isServerPickerOpen(), "Escape dismisses server picker popover");
+
+	// 5. Settings Popover + Kill Switch visual capture & Escape dismissal.
+	win.openSettings();
+	Expect.isTrue(win.isSettingsOpen(), "settings popover opens");
+	win.setKillSwitch(true);
+	driver.drainPendingWork();
+	Expect.isTrue(win.isKillSwitchEnabled(), "kill switch turns on");
+	Image settingsImg = GUI.capture(win.rootView(), layers);
+	savePngCapture("build/screenshots/vpn-settings-killswitch.png", settingsImg);
+	driver.gesture.pressEscape(win);
+	Expect.isFalse(win.isSettingsOpen(), "Escape dismisses settings popover");
+
+	// Reset Kill Switch OFF and disconnect cleanly, then verify ErrorState expansion & restoration.
+	win.setKillSwitch(false);
+	driver.drainPendingWork();
+	win.disconnect();
+	driver.drainPendingWork();
+	double heightBeforeError = win.nativeWindow().contentHeight();
+	driver.tunnel.setFailNext(true);
+	win.connect();
+	driver.drainPendingWork();
+	Expect.isTrue(win.isErrorVisible(), "error banner shown after failed connect");
+	Expect.isTrue(win.nativeWindow().contentHeight() > heightBeforeError + 40.0, "window expands downward cleanly for error banner");
+	Image errorImg = GUI.capture(win.rootView(), layers);
+	savePngCapture("build/screenshots/vpn-error.png", errorImg);
+	driver.gesture.pressEscape(win);
+	Expect.isFalse(win.isErrorVisible(), "Escape dismisses error banner");
+	Expect.isTrue(Math.absDouble(win.nativeWindow().contentHeight() - heightBeforeError) < 1.0, "window height restores cleanly after dismissing error");
+}
+
+bool badgeAndColorMatchState(VpnWindow win) {
+	VpnUiPhase p = win.phase();
+	ShieldTone tone = win.statusBadgeTone();
+	RGBA dot = win.statusDotColor();
+	string title = win.statusTitleText();
+	if (p == VPN_UI_CONNECTED) {
+		return tone == SHIELD_TONE_CONNECTED && dot == RGBA(52, 199, 89, 255) && title == "Connected";
+	}
+	if (p == VPN_UI_CONNECTING) {
+		return tone == SHIELD_TONE_CONNECTING && dot == RGBA(245, 166, 35, 255) && title == "Connecting…";
+	}
+	if (p == VPN_UI_RECONNECTING) {
+		return tone == SHIELD_TONE_CONNECTING && dot == RGBA(245, 166, 35, 255) && title == "Reconnecting…";
+	}
+	if (p == VPN_UI_DISCONNECTING) {
+		return tone == SHIELD_TONE_CONNECTING && dot == RGBA(245, 166, 35, 255) && title == "Disconnecting…";
+	}
+	if (win.isErrorVisible()) {
+		return tone == SHIELD_TONE_ERROR && dot == RGBA(235, 87, 80, 255) && title == "Not connected";
+	}
+	return tone == SHIELD_TONE_DISCONNECTED && dot == RGBA(142, 149, 162, 255) && title == "Not connected";
+}
+
+int main() {
+	Expect.isTrue(SystemTray.isAvailable(), "desktop host reports SystemTray.isAvailable()");
+
+	var dir = TestDir();
+	string canarySecret = "QA_CANARY_PRIVATE_KEY_NEVER_EXPOSE_98765=";
+	string pUsWest = dir.join("profiles/us-west.conf");
+	string pEuFrank = dir.join("profiles/eu-frankfurt.conf");
+	string pJpTokyo = dir.join("profiles/jp-tokyo.conf");
+	dir.writeFile("profiles/us-west.conf", f"[Interface]\nPrivateKey = {canarySecret}\nAddress = 10.100.0.2/24\n\n[Peer]\nPublicKey = pub-us-west\nEndpoint = 198.51.100.10:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n");
+	dir.writeFile("profiles/eu-frankfurt.conf", f"[Interface]\nPrivateKey = {canarySecret}\nAddress = 10.100.1.5/24\n\n[Peer]\nPublicKey = pub-eu-frank\nEndpoint = 198.51.100.20:51820\nAllowedIPs = 10.50.0.0/24, 192.168.10.0/24\n");
+	dir.writeFile("profiles/jp-tokyo.conf", f"[Interface]\nPrivateKey = {canarySecret}\nAddress = 10.100.2.8/24\n\n[Peer]\nPublicKey = pub-jp-tokyo\nEndpoint = 198.51.100.30:51820\nAllowedIPs = 0.0.0.0/0\n");
+	Vector<string> servers = [pUsWest, pEuFrank, pJpTokyo];
+
+	var settings = Settings(dir.join("config"));
+	settings.choose(pJpTokyo);
+	settings.choose(pEuFrank);
+	settings.choose(pUsWest);
+
+	GUI.setAppName("VPN");
+	GUI.initialize(256);
+	var hostScope = CallbackScope();
+	var winScope = CallbackScope();
+	VpnWindow? openedWin = null;
+	UIWatchdogProbe? wdProbeOpt = null;
+
+	try {
+		var host = QaAppHost();
+		var attachment = GUI.attachHost(host, hostScope);
+		var tunnel = QaControlledTunnel();
+		var win = VpnWindow(settings, tunnel, winScope);
+		openedWin = win;
+		win.open();
+
+		var driver = VpnQaDriver(win, tunnel, attachment, servers);
+
+		// Phase A: Visual & pixel verification of dark window + native amber IProgressIndicator + popovers + error expansion.
+		verifyVisualAmberSpinnerAndStates(driver);
+
+		// Phase B: Declarative QASuite covering all 9 VPN states, 100% edges, invariants,
+		// 5x CommuterConnectAndSwitch journey, 200-step seeded monkey, 60-step live resize, and 1.5s idle CPU.
+		var wdProbe = UIWatchdogProbe(25.0, true);
+		wdProbeOpt = wdProbe;
+		var resizeSweep = UIWindowResizeSweep(win.nativeWindow(), 60, 360.0, 560.0, 296.0, 440.0);
+
+		var budget = QABudget().maxStallMs(25.0).maxP95Ms(16.0).maxViewSwitchMs(16.0).minSustainedFps(60.0).maxFrameP95Ms(8.0).maxIdleCpuPct(5.0).maxRssGrowthMb(24.0).maxExceptions(0).maxWatchdogTrips(0).requireFullEdgeCoverage(true);
+
+		var report = QASuite("VpnQA")
+			.budget(budget)
+			.watchdog(() => wdProbe.tripCount())
+			.state("Disconnected", () => win.phase() == VPN_UI_DISCONNECTED && !win.isErrorVisible() && !win.isServerPickerOpen() && !win.isSettingsOpen())
+			.state("Connecting", () => win.phase() == VPN_UI_CONNECTING && !win.isServerPickerOpen() && !win.isSettingsOpen())
+			.state("Connected", () => win.phase() == VPN_UI_CONNECTED && !win.isErrorVisible() && !win.isServerPickerOpen() && !win.isSettingsOpen())
+			.state("Reconnecting", () => win.phase() == VPN_UI_RECONNECTING && !win.isServerPickerOpen() && !win.isSettingsOpen())
+			.state("Disconnecting", () => win.phase() == VPN_UI_DISCONNECTING && !win.isServerPickerOpen() && !win.isSettingsOpen())
+			.state("ErrorState", () => win.isErrorVisible() && win.phase() == VPN_UI_DISCONNECTED && !win.isServerPickerOpen() && !win.isSettingsOpen())
+			.state("ServerPickerOpen", () => win.isServerPickerOpen() && !win.isSettingsOpen())
+			.state("SettingsOpen", () => win.isSettingsOpen() && !win.isServerPickerOpen())
+			.state("KillSwitchEnabled", () => win.isKillSwitchEnabled() && win.phase() == VPN_UI_CONNECTED && !win.isErrorVisible() && !win.isServerPickerOpen() && !win.isSettingsOpen())
+			.initialState("Disconnected")
+		// Core Connect / Disconnect / Cancel / Error Recovery edges
+			.transition("Disconnected", "Connecting", "connect", () => {
+					win.connect();
+				}, QA_ACTION_TRANSITION, 3)
+			.transition("Connecting", "Connected", "complete_connect", () => {
+					tunnel.setFailNext(false);
+					driver.drainPendingWork();
+				}, QA_ACTION_TRANSITION, 4)
+			.transition("Connecting", "Disconnecting", "cancel_connect", () => {
+					driver.gesture.pressEscape(win);
+				}, QA_ACTION_TRANSITION, 2)
+			.transition("Connecting", "ErrorState", "connect_error", () => {
+					tunnel.setFailNext(true);
+					driver.drainPendingWork();
+				}, QA_ACTION_TRANSITION, 2)
+			.transition("Connected", "Disconnecting", "disconnect", () => {
+					win.disconnect();
+				}, QA_ACTION_TRANSITION, 3)
+			.transition("Disconnecting", "Disconnected", "complete_disconnect", () => {
+					driver.drainPendingWork();
+				}, QA_ACTION_TRANSITION, 5)
+			.transition("ErrorState", "Connecting", "retry_connect", () => {
+					win.connect();
+				}, QA_ACTION_TRANSITION, 3)
+			.transition("ErrorState", "Disconnected", "dismiss_error_escape", () => {
+					driver.gesture.pressEscape(win);
+				}, QA_ACTION_VIEW_SWITCH, 2)
+		// Server switching while Disconnected (via Popover) and while Connected (via Reconnecting)
+			.transition("Disconnected", "ServerPickerOpen", "open_server_picker", () => {
+					win.openServerPicker();
+				}, QA_ACTION_VIEW_SWITCH, 3)
+			.transition("ServerPickerOpen", "Disconnected", "pick_server_disconnected", () => {
+					int idx = driver.nextAlternateRecentIndex();
+					win.selectRecentProfileAt(idx);
+					driver.drainPendingWork();
+				}, QA_ACTION_VIEW_SWITCH, 3)
+			.transition("ServerPickerOpen", "Disconnected", "dismiss_picker_escape", () => {
+					driver.gesture.pressEscape(win);
+				}, QA_ACTION_VIEW_SWITCH, 2)
+			.transition("Connected", "Reconnecting", "switch_server_connected", () => {
+					string nextPath = driver.nextAlternateServerPath();
+					win.selectProfile(nextPath);
+				}, QA_ACTION_VIEW_SWITCH, 3)
+			.transition("Reconnecting", "Connected", "complete_reconnect", () => {
+					tunnel.setFailNext(false);
+					driver.drainPendingWork();
+				}, QA_ACTION_TRANSITION, 4)
+			.transition("Reconnecting", "Disconnecting", "cancel_reconnect", () => {
+					driver.gesture.pressEscape(win);
+				}, QA_ACTION_TRANSITION, 2)
+			.transition("Reconnecting", "ErrorState", "reconnect_error", () => {
+					tunnel.setFailNext(true);
+					driver.drainPendingWork();
+				}, QA_ACTION_TRANSITION, 2)
+		// Kill Switch & Settings Popover edges
+			.transition("Connected", "KillSwitchEnabled", "enable_kill_switch", () => {
+					win.setKillSwitch(true);
+					driver.drainPendingWork();
+				}, QA_ACTION_INTERACTION, 3)
+			.transition("KillSwitchEnabled", "Connected", "disable_kill_switch", () => {
+					win.setKillSwitch(false);
+					driver.drainPendingWork();
+				}, QA_ACTION_INTERACTION, 3)
+			.transition("KillSwitchEnabled", "Reconnecting", "switch_server_kill_switch", () => {
+					string nextPath = driver.nextAlternateServerPath();
+					win.selectProfile(nextPath);
+				}, QA_ACTION_VIEW_SWITCH, 2)
+			.transition("KillSwitchEnabled", "Disconnecting", "disconnect_kill_switch", () => {
+					win.disconnect();
+				}, QA_ACTION_TRANSITION, 2)
+			.transition("Disconnected", "SettingsOpen", "open_settings", () => {
+					win.openSettings();
+				}, QA_ACTION_VIEW_SWITCH, 3)
+			.transition("SettingsOpen", "*", "toggle_kill_switch_settings", () => {
+					win.toggleKillSwitch();
+					driver.drainPendingWork();
+				}, QA_ACTION_INTERACTION, 2)
+			.transition("SettingsOpen", "Disconnected", "close_settings_escape", () => {
+					driver.gesture.pressEscape(win);
+				}, QA_ACTION_VIEW_SWITCH, 3)
+		// Global pointer hover / status check self-loop valid in every state
+			.transition("*", "*", "hover_pointer_burst", () => {
+					var mods = AppKeyModifiers(false, false, false, false);
+					win.onPrimaryButtonPointer(AppPointerEvent(APP_POINTER_ENTERED, APP_POINTER_BUTTON_NONE, 40.0, 18.0, mods, 0));
+					win.onPrimaryButtonPointer(AppPointerEvent(APP_POINTER_EXITED, APP_POINTER_BUTTON_NONE, 0.0, 0.0, mods, 0));
+					win.onSettingsButtonPointer(AppPointerEvent(APP_POINTER_ENTERED, APP_POINTER_BUTTON_NONE, 12.0, 12.0, mods, 0));
+					win.onSettingsButtonPointer(AppPointerEvent(APP_POINTER_EXITED, APP_POINTER_BUTTON_NONE, 0.0, 0.0, mods, 0));
+				}, QA_ACTION_INTERACTION, 2)
+		// Global invariants enforced after EVERY transition, journey step, and monkey step
+			.invariant("window_open", () => win.nativeWindow().isOpen())
+			.invariant("zero_watchdog_trips", () => wdProbe.tripCount() == 0)
+			.invariant("spinner_matches_phase", () => {
+					VpnUiPhase p = win.phase();
+					bool expectedSpin = p == VPN_UI_CONNECTING || p == VPN_UI_RECONNECTING || p == VPN_UI_DISCONNECTING;
+					return win.isSpinnerRunning() == expectedSpin && win.isSpinnerVisible() == expectedSpin;
+				})
+			.invariant("status_badge_and_color_match_state", () => badgeAndColorMatchState(win))
+			.invariant("popovers_mutually_exclusive", () => !(win.isServerPickerOpen() && win.isSettingsOpen()))
+			.invariant("no_secret_key_in_ui", () => !win.activeProfileName().contains(canarySecret) && !win.statusTitleText().contains(canarySecret) && !win.primaryButtonTitle().contains(canarySecret))
+		// Realistic 5x CommuterConnectAndSwitch user journey for leak & workflow verification
+			.journey("CommuterConnectAndSwitch", [
+			"open_server_picker",
+			"pick_server_disconnected",
+			"connect",
+			"complete_connect",
+			"enable_kill_switch",
+			"switch_server_kill_switch",
+			"complete_reconnect",
+			"disconnect",
+			"complete_disconnect",
+			"connect",
+			"connect_error",
+			"retry_connect",
+			"complete_connect",
+			"disconnect",
+			"complete_disconnect"
+		], 5)
+			.monkey(20261208ULL, 200)
+			.benchmarkLoop("live_resize_60", 60, () => { resizeSweep.step(); }).idleCheck("idle_1500ms", 1500).exploreAllEdges(true).run();
+
+		resizeSweep.restoreSize();
+
+		// Ensure clean disconnected state for UIMonkey standalone 60-step resize sweep check.
+		if (win.isSettingsOpen()) { win.closeSettings(); }
+		if (win.isServerPickerOpen()) { win.closeServerPicker(); }
+		if (win.isErrorVisible()) { win.dismissError(); }
+		if (win.phase() == VPN_UI_CONNECTING || win.phase() == VPN_UI_RECONNECTING) {
+			tunnel.setFailNext(false);
+			driver.drainPendingWork();
+		}
+		if (win.phase() == VPN_UI_CONNECTED) {
+			win.disconnect();
+			driver.drainPendingWork();
+		}
+		if (win.phase() == VPN_UI_DISCONNECTING) {
+			driver.drainPendingWork();
+		}
+
+		// Phase C: Standalone UIMonkeyRunner 60-step live resize sweep verification.
+		var monkeyRunner = UIMonkeyRunner(20261208ULL, win.nativeWindow());
+		var monkeyBudget = UIMonkeyBudget(25.0, 16.0, 16.0, 60.0, 8.0, 0, 0);
+		var monkeyReport = UIMonkeyReport(20261208ULL);
+		monkeyRunner.benchmarkResizeSweep(monkeyReport, monkeyBudget, win.nativeWindow(), 60);
+
+		FileSystem.mkdirp("build", 0o755);
+		report.writeJson("build/qa-report.json");
+		Console.log(report.summary());
+		Console.log(f"UIMonkey Resize Sweep: {monkeyReport.summary()}");
+
+		report.assertPassed();
+		monkeyReport.assertPassed();
+		Expect.isTrue(report.stateCoveragePct == 100.0, "100% state coverage required");
+		Expect.isTrue(report.edgeCoveragePct == 100.0, "100% edge coverage required");
+		Expect.intEq(report.statesCovered, 9, "all 9 VPN states covered");
+		Expect.intEq(report.journeysPassed, 1, "CommuterConnectAndSwitch 5x journey passed");
+		Expect.intEq(report.monkeySteps, 200, "200 seeded monkey steps executed");
+		Expect.intEq(report.benchmarkFrames, 60, "60-step live resize loop executed");
+		Expect.isTrue(report.idleChecked && report.idleCpuPct < 5.0, "1.5s idle CPU below 5%");
+		Expect.isTrue(report.rssGrowthMb < 24.0, "RSS growth below 24 MiB across 5x journey + 200 monkey steps");
+		Expect.isTrue(tunnel.connectCount() >= 10 && tunnel.disconnectCount() >= 5, "real background tunnel actions executed");
+
+		Console.log("PASS: VPN QASuite + UIMonkey + native amber spinner visual verification all green");
+		return 0;
+	} finally {
+		if (wdProbeOpt != null) { wdProbeOpt.restore(); }
+		if (openedWin != null) {
+			openedWin.close();
+			if (openedWin.nativeWindow().isOpen()) { openedWin.nativeWindow().close(); }
+		}
+		winScope.cancel();
+		hostScope.cancel();
+		GUI.close();
+		dir.cleanup();
+	}
+}
