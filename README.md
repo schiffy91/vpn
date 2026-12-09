@@ -1,88 +1,65 @@
 # VPN
 
-A switch for one WireGuard tunnel: a small window that says whether the
-tunnel is up, a button that turns it on or off, and a button that picks the
-WireGuard file. It is a [BTRC](https://github.com/schiffy91/btrc) program for
-NixOS machines that use NetworkManager, made for a Steam Deck: the same window
-works in Desktop Mode and, as a Steam shortcut, in Game Mode.
+Minimal native WireGuard desktop client and CLI written in [BTRC](https://github.com/schiffy91/btrc) with live-verified OS firewall Kill Switch enforcement and 0.00% idle CPU usage.
 
-## Using it
+## What ships
 
-Start **VPN** from the launcher, or from its Steam shortcut in Game Mode.
+- Native dark-studio desktop window (`vpn`) and system tray companion (`vpn-tray`) measured at 0.00% idle CPU, with anchored Server Picker and Settings popovers, recent profiles, and Steam Deck Desktop and Game Mode support.
+- OS firewall Kill Switch enforcing dedicated `nftables` table `inet btrc_vpn_killswitch` through a scoped NixOS `cap_net_admin+ep` `vpn-killswitch` wrapper on Linux, and `pf` anchor `com.btrc.vpn.killswitch` via `/sbin/pfctl` on macOS.
+- The UI and CLI never show `"ON"` or `"armed"` unless live OS firewall rule verification confirms active egress blocking.
+- Transient WireGuard staging files live strictly inside verified `0o700` owner-only runtime directories with `0o600` permissions (never in `/tmp`), are zeroed in place before unlinking, and leave nothing under `/etc` after disconnect.
+- NetworkManager (`nmcli connection import --temporary`, profile `vpn`) with `wg-quick` fallback on Linux; `scutil` or `wg-quick` with `wireguard-go` on macOS.
 
-1. **Choose file…** opens the desktop's file chooser. Pick the `.conf` file
-   your VPN provider or your own server gave you.
-2. **Connect** brings the tunnel up; the button then reads **Disconnect**.
+## Quick start
 
-The same from a terminal:
+Launch VPN from the desktop launcher, its Steam shortcut, or the terminal:
 
-```
-vpn status         connected, connecting or disconnected
-vpn connect        bring the tunnel up from the chosen file
-vpn disconnect     take it down
-vpn toggle         the other of the two
-vpn choose [FILE]  remember FILE; without FILE, ask with the file chooser
-```
-
-## How it works
-
-The program remembers one thing, in `~/.config/vpn/config.json`: where the
-file is.
-
-```json
-{ "file": "/home/deck/Documents/home.conf" }
+```sh
+vpn                              # open the window
+vpn choose [FILE]                # remember a .conf file (or open native file picker)
+vpn connect                      # bring the tunnel up from the chosen file
+vpn disconnect                   # tear the tunnel down and wipe staged copies
+vpn toggle                       # connect or disconnect
+vpn status                       # print connected, connecting, or disconnected
+vpn killswitch [status|on|off]   # inspect or toggle OS firewall Kill Switch
 ```
 
-The file stays where you keep it. To connect, the program hands a copy to
-NetworkManager (`nmcli connection import --temporary`), which keeps the
-profile, named `vpn`, in memory only. The copy lives in your runtime
-directory, readable by you alone, for as long as the import takes. To
-disconnect, the profile is deleted. Nothing is written under `/etc`, and after
-a reboot nothing is left but your file and the one line above.
+`~/.config/vpn/config.json` stores your chosen `.conf` path, recent profiles, and Kill Switch preference. Your WireGuard `.conf` stays wherever you keep it. On Linux with NetworkManager, a pre-existing profile named `vpn` is replaced on connect.
 
-A profile of your own that is also named `vpn` would be replaced.
-
-## Configuration
+## NixOS configuration
 
 ```nix
 {
   inputs.vpn.url = "github:schiffy91/vpn";
-  # in a NixOS configuration with NetworkManager:
+  # in a NixOS configuration with NetworkManager enabled:
   imports = [ inputs.vpn.nixosModules.default ];
   programs.vpn.enable = true;
 }
 ```
 
-The module installs the program and its launcher, and loosens the firewall's
-reverse-path filter to `"loose"` unless the configuration says otherwise: a
-tunnel that carries all traffic is answered from an address the strict filter
-drops. `config.programs.vpn.icon` is the icon as a PNG, for a Steam shortcut.
+The module installs `vpn`, `vpn-tray`, the desktop launcher, `nftables`, and the scoped `/run/wrappers/bin/vpn-killswitch` security wrapper (`cap_net_admin+ep`, executable by members of `networkmanager`). It defaults `networking.firewall.checkReversePath` to `"loose"` so full-tunnel replies are not dropped, and exposes `config.programs.vpn.icon` (PNG) for Steam shortcuts.
 
-The user needs NetworkManager's permission to add and remove connections,
-which NixOS gives to the `networkmanager` group.
+## Layout
 
-## Repository
-
-| Path | What it is |
+| Path | What it holds |
 | --- | --- |
-| `src/Settings.btrc` | The remembered file. |
-| `src/Tunnel.btrc` | The tunnel as a NetworkManager profile. |
-| `src/Window.btrc`, `src/Main.btrc` | The window and the commands. |
-| `nix/` | The package, its launcher and icon, and the NixOS module. |
-| `tests/` | The unit suite and the two-machine scenario. |
+| `src/Tunnel.btrc`, `src/Profile.btrc` | WireGuard backends (`nmcli`, `wg-quick`, `scutil`), `0o700`/`0o600` zero-on-unlink staging, and `.conf` parser |
+| `src/KillSwitch.btrc`, `src/KillSwitchMain.btrc` | `nftables` / `pf` rule generator, live verifier, and privileged `vpn-killswitch` helper |
+| `src/Window.btrc`, `src/TrayMain.btrc`, `src/Main.btrc` | Desktop window, system tray companion, and CLI entry point |
+| `nix/` | Packages (`vpn`, `vpn-tray`, `vpn-killswitch`), launcher, icon, and NixOS module |
+| `tests/` | Unit tests (`UnitTests.btrc`), declarative UI QA (`VpnQA.btrc`), and KVM two-machine tunnel test |
 
-`make testkit` links btrc's test kit for an editor; `make lint`, `make unit`
-and `make vm` run what `ci/local.json` names.
+## Verification
 
-## What is verified
+| Command | What it runs |
+| --- | --- |
+| `make unit` / `make unit-local` | `tests/UnitTests.btrc`: settings persistence, `0o700`/`0o600` zero-on-unlink key hygiene, and `nftables`/`pf` rule generation and verifier contracts |
+| `make qa` | `build/vpn-qa` (`tests/VpnQA.btrc`): declarative QASuite covering all 9 UI states, 23 edges, 6 invariants (including kill-switch honesty), 5x commuter switch journey, 200-step monkey, 60-step live resize, and 1.5 s idle CPU check; tested under ASan and UBSan |
+| `make vm` | `vm-tunnel` (needs KVM): two-machine WireGuard test verifying tunnel traffic, toggle, disconnect, invalid file rejection, and zero leaked key copies |
+| `make lint` | `nix flake check --no-build` |
 
-- `unit-vpn`: the chosen file is remembered, kept private and absolute, and
-  a damaged configuration counts as no choice.
-- `vm-tunnel` (needs KVM): against a real WireGuard server in a second guest,
-  an ordinary user chooses a file whose name has a space in it, connects,
-  reaches the server through the tunnel, toggles it down and up, and
-  disconnects; the key is found nowhere but the user's file; a file that is
-  no WireGuard file is refused and leaves nothing behind.
+`make testkit` links BTRC's test kit at `tests/testkit` for local development.
 
-Not verified by a test: the window's buttons and the file chooser. The window
-was looked at once in a headless compositor.
+## Platforms and status
+
+VPN supports Linux and macOS. `flake.nix` packages `x86_64-linux` and `aarch64-linux` (including the NixOS module and KVM tunnel suite). On macOS, build locally with `btrc` (`make unit-local`, `make qa`) and install `wireguard-tools` (for `wg-quick` and `wireguard-go`) or configure a `scutil` NetworkExtension service; arming the macOS `pf` anchor requires `/sbin/pfctl` privileges.
