@@ -150,11 +150,10 @@ class VpnTunnelWork implements IBackgroundWork {
 			} catch (string error) {
 				self.problem = error;
 				self.hasProblem = true;
-				if (!self.requestedFile.isEmpty()) {
-					try { self.settings.choose(self.requestedFile); } catch (string ignored) {}
-				}
 				if (self.tunnel.state() == TUNNEL_DOWN) {
-					try { self.settings.clearConnectedSince(); } catch (string ignored) {}
+					try { self.settings.chooseAndMarkConnected(self.requestedFile, 0LL); } catch (string ignored) {}
+				} else if (!self.requestedFile.isEmpty()) {
+					try { self.settings.choose(self.requestedFile); } catch (string ignored) {}
 				}
 			}
 		} else if (self.kind == VPN_WORK_CONNECT) {
@@ -1149,9 +1148,11 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	public void close() {
 		if (self.closed) { return; }
 		self.closed = true;
-		self.statusSpinner.setRunning(false);
-		self.serverPickerPopover.dismiss();
-		self.settingsPopover.dismiss();
+		if (self.window.isOpen()) {
+			try { self.statusSpinner.setRunning(false); } catch (string ignored) {}
+			try { self.serverPickerPopover.dismiss(); } catch (string ignored) {}
+			try { self.settingsPopover.dismiss(); } catch (string ignored) {}
+		}
 		var idle = self.idleTimer;
 		self.idleTimer = null;
 		if (idle != null) { idle.cancel(); }

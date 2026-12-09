@@ -96,6 +96,7 @@ class Settings {
 
 	public void setKillSwitch(bool enabled) {
 		SettingsSnapshot current = self.load();
+		if (current.killSwitch == enabled && FileSystem.isFile(self.path)) { return; }
 		self.writeConfig(current.file, current.recentFiles, enabled, current.connectedSinceEpoch);
 	}
 

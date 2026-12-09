@@ -1,6 +1,7 @@
 import Library.System.FileSystem;
 import Library.System.Platform;
 import Library.System.Process;
+import Library.UI.Native.Tray.TrayModel;
 
 // Resolves companion executables (such as sibling `vpn` invoked by `vpn-tray`) relative to
 // the running binary or an explicit Nix-pinned path rather than relying on an unpinned `PATH` lookup.
@@ -58,10 +59,10 @@ class VpnExecutable {
 		return "";
 	}
 
-	// Formats a shell-safe command invoking the resolved sibling `vpn` binary.
-	class string trayCommand(string vpnBinaryPath, string subcommand = "") {
-		string quoted = ShellWords.quote(vpnBinaryPath);
-		if (subcommand.isEmpty()) { return quoted; }
-		return f"{quoted} {ShellWords.quote(subcommand)}";
+	// Builds a structured argv command invoking the resolved sibling `vpn` binary without shell interpolation.
+	class TrayCommand trayCommand(string vpnBinaryPath, string subcommand = "") {
+		Vector<string> args = [];
+		if (!subcommand.isEmpty()) { args.push(subcommand); }
+		return TrayCommand(vpnBinaryPath, args);
 	}
 }

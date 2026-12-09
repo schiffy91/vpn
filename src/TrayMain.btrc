@@ -48,9 +48,9 @@ class VpnTrayStatus {
 		}
 		try {
 			string vpnBin = VpnExecutable.resolveSiblingVpn();
-			string toggleCmd = VpnExecutable.trayCommand(vpnBin, "toggle");
-			string openCmd = VpnExecutable.trayCommand(vpnBin);
-			var statusTray = SystemTray("VPN").tip("VPN: Not connected").item("Toggle VPN", toggleCmd).item("Open VPN", openCmd).item("Quit", TraySignal.quit());
+			TrayCommand toggleCmd = VpnExecutable.trayCommand(vpnBin, "toggle");
+			TrayCommand openCmd = VpnExecutable.trayCommand(vpnBin);
+			var statusTray = SystemTray("VPN").tip("VPN: Not connected").itemArgv("Toggle VPN", toggleCmd.executable, toggleCmd.args).itemArgv("Open VPN", openCmd.executable, openCmd.args).item("Quit", TraySignal.quit());
 			string initialIcon = self.icons.trayPathFor(SHIELD_TONE_DISCONNECTED);
 			if (!initialIcon.isEmpty()) { statusTray.icon(initialIcon); }
 			statusTray.show();

@@ -6,6 +6,7 @@ import Library.System.Platform;
 import Library.System.Process;
 import Library.Testing;
 import Library.UI.Native.Tray;
+import Library.UI.Native.Tray.TrayModel;
 
 import vpn.Executable;
 import vpn.Icon;
@@ -402,9 +403,14 @@ void testSiblingExecutableResolution() {
 		string pinnedResolved = VpnExecutable.resolveSiblingVpn(fakeTray, pinnedVpn);
 		Expect.strEq(pinnedResolved, PathTools.absolute(pinnedVpn), "honors explicit VPN_BIN store path pin");
 
-		string toggleCmd = VpnExecutable.trayCommand(resolved, "toggle");
-		Expect.isTrue(toggleCmd.endsWith(" toggle"), "formats subcommand after quoted binary");
-		Expect.isTrue(toggleCmd.startsWith("'"), "quotes paths containing spaces safely");
+		TrayCommand toggleCmd = VpnExecutable.trayCommand(resolved, "toggle");
+		Expect.strEq(toggleCmd.executable, resolved, "trayCommand preserves exact binary path containing spaces without shell quoting");
+		Expect.intEq(toggleCmd.args.length, 1, "trayCommand passes subcommand as one argv entry");
+		Expect.strEq(toggleCmd.args.get(0), "toggle", "trayCommand preserves toggle subcommand");
+
+		TrayCommand openCmd = VpnExecutable.trayCommand(resolved);
+		Expect.strEq(openCmd.executable, resolved, "open trayCommand preserves exact binary path");
+		Expect.intEq(openCmd.args.length, 0, "open trayCommand uses empty argv");
 	} finally { dir.cleanup(); }
 }
 
